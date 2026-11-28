@@ -23,7 +23,7 @@ class ObjDataset(Dataset):
     def __init__(self, obj_dir, json_dir, num_points=8192, augment=True,
                  max_vertices=100000, binary=False, num_classes=53,
                  deterministic=False, seed=0, compute_weights=True,
-                 class_weight_mode='legacy'): # Change default to 53
+                 class_weight_mode='legacy', return_offsets=False): # Change default to 53
         self.obj_dir = obj_dir
         self.json_dir = json_dir
         self.num_points = num_points
@@ -45,6 +45,10 @@ class ObjDataset(Dataset):
         #                на AdamW разница между режимами сводится к постоянному
         #                множителю и на обучение НЕ влияет)
         self.class_weight_mode = class_weight_mode
+        # return_offsets=True -> в семпле дополнительно лежат 'instances' и
+        # 'offsets' (цель для offset-головы). По умолчанию выключено, чтобы
+        # не менять формат выборки у обычных запусков.
+        self.return_offsets = return_offsets
 
         if self.augment:
             self.elastic_distortion = ElasticDistortion(
@@ -176,6 +180,22 @@ class ObjDataset(Dataset):
             data = json.load(f)
         return np.array(data['labels'], dtype=np.int64)
 
+    def _read_instances(self, json_path):
+        """Инстансы зубов из GT (второй массив в .json).
+
+        В 3DTeethSeg'22 рядом с 'labels' лежит 'instances' - номер инстанса
+        зуба для каждой вершины (0 = фон). Он НИГДЕ не использовался в пайплайне,
+        хотя именно он даёт центроиды зубов, а значит и возможность предсказывать
+        инстансы, а не только классы (подход IGIP/TeethGNN из челленджа).
+
+        'labels' и 'instances' - массивы одной длины, выровненные по вершинам.
+        """
+        with open(json_path, 'r') as f:
+            data = json.load(f)
+        if 'instances' not in data:
+            return None
+        return np.array(data['instances'], dtype=np.int64)
+
     def _remap_labels(self, labels):
         """
         Remap FDI two-digit notation to a continuous range [0, 52].
@@ -222,6 +242,26 @@ class ObjDataset(Dataset):
 
         return remapped
 
+
+    @staticmethod
+    def _instance_offsets(pos, instances):
+        """Целевые офсеты: центроид инстанса минус сама точка (в нормализованных
+        координатах). Для фона офсет = 0."""
+        offsets = np.zeros_like(pos, dtype=np.float32)
+        tooth = instances > 0
+        if not tooth.any():
+            return offsets
+        ids = instances[tooth]
+        pts = pos[tooth]
+        n_inst = int(ids.max()) + 1
+        sums = np.zeros((n_inst, 3), dtype=np.float64)
+        counts = np.zeros(n_inst, dtype=np.float64)
+        np.add.at(sums, ids - 1, pts)
+        np.add.at(counts, ids - 1, 1.0)
+        counts[counts == 0] = 1.0
+        centroids = sums / counts[:, None]
+        offsets[tooth] = (centroids[ids - 1] - pts).astype(np.float32)
+        return offsets
 
     def _augment_features(self, features):
         pos = features[:, :3].copy()
@@ -298,13 +338,18 @@ class ObjDataset(Dataset):
         try:
             features = self._read_obj_file(obj_path)
             labels = self._read_ground_truth(json_path)
+            instances = self._read_instances(json_path)
 
             min_len = min(len(features), len(labels))
             features, labels = features[:min_len], labels[:min_len]
+            if instances is not None:
+                instances = instances[:min_len]
 
             if self.max_vertices and len(features) > self.max_vertices:
                 indices = self._rng(idx).choice(len(features), self.max_vertices, replace=False)
                 features, labels = features[indices], labels[indices]
+                if instances is not None:
+                    instances = instances[indices]
 
             if self.augment:
                 features = self._augment_features(features)
@@ -320,6 +365,8 @@ class ObjDataset(Dataset):
                 indices = self._rng(idx).choice(len(features), self.num_points, replace=False)
 
             features, labels = features[indices], labels[indices]
+            if instances is not None:
+                instances = instances[indices]
 
             if with_replacement:
                 # Скан короче num_points -> точки выбираются С ЗАМЕНОЙ, и в сеть
@@ -332,11 +379,20 @@ class ObjDataset(Dataset):
                                                size=(self.num_points, 3)).astype(np.float32)
                 features[:, :3] += jitter
 
-            return {
+            sample = {
                 'pos': torch.from_numpy(features[:, :3]).float(),
                 'x': torch.from_numpy(features[:, 3:]).float(),
                 'y': torch.from_numpy(labels).long() # This should now be in range [0, 52]
             }
+
+            if instances is not None and self.return_offsets:
+                # Офсет от каждой точки к центроиду её инстанса (зуба).
+                # Это цель для offset-головы: по смещению точки можно
+                # сгруппировать точки в зубы (подход TeethGNN/IGIP).
+                sample['instances'] = torch.from_numpy(instances).long()
+                sample['offsets'] = torch.from_numpy(
+                    self._instance_offsets(features[:, :3], instances)).float()
+            return sample
         except Exception as e:
             # Bounded fallback: surface the real failure instead of silently
             # recursing into the next index, which historically masked an

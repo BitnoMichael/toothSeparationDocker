@@ -164,8 +164,20 @@ class DentalSegmentationTrainer:
             y = batch['y'].to(self.device)
 
             with torch.set_grad_enabled(is_train), autocast(enabled=self.use_amp):
-                outputs = model(pos, x)
+                if self.use_instance_loss:
+                    outputs, offsets = model(pos, x)
+                else:
+                    outputs = model(pos, x)
                 loss = criterion(outputs.reshape(-1, self.config['num_classes']), y.reshape(-1))
+                if self.use_instance_loss and 'offsets' in batch:
+                    # Офсеты к центроидам инстансов (зубов). Ошибка считается
+                    # только по точкам зубов: у фона офсет не определён.
+                    tgt_off = batch['offsets'].to(self.device)
+                    inst = batch['instances'].to(self.device)
+                    mask = (inst > 0).unsqueeze(-1).float()
+                    off_err = (offsets - tgt_off).abs() * mask
+                    denom = mask.sum().clamp(min=1.0)
+                    loss = loss + self.config['instance_loss'] * (off_err.sum() / denom)
 
             if is_train:
                 loss_scaled = loss / accumulation_steps
@@ -328,12 +340,17 @@ class DentalSegmentationTrainer:
         return 0
 
     def _initialize_components(self, dataset, load_checkpoint=True):
+        self.use_instance_loss = float(self.config.get('instance_loss', 0.0)) > 0.0
         self.model = HybridPointTransformer(
             num_classes=self.config['num_classes'],
             d_model=self.config['d_model'],
             nhead=self.config['nhead'],
-            debug=self.config.get('debug_model', False)
+            debug=self.config.get('debug_model', False),
+            use_offset_head=self.use_instance_loss
         ).to(self.device)
+        if self.use_instance_loss:
+            print(f"✅ Offset-голова включена (инстанс-лосс, "
+                  f"lambda={self.config['instance_loss']})")
 
         # Окно усреднения running-статистик BatchNorm (см. _bn_recalibrate).
         bn_momentum = self.config.get('bn_momentum', 0.01)
@@ -486,6 +503,7 @@ class DentalSegmentationTrainer:
             num_classes=cfg['num_classes'],
             deterministic=False,
             class_weight_mode=cfg.get('class_weight_mode', 'legacy'),
+            return_offsets=float(cfg.get('instance_loss', 0.0)) > 0.0,
         )
 
         # --- валидация -------------------------------------------------------
@@ -807,6 +825,11 @@ def get_args():
     parser.add_argument('--no_augment', action='store_true',
                         help='Отключить аугментации (включая ElasticDistortion). Полезно при отладке.')
     parser.add_argument('--debug_model', action='store_true', help='Отладочный режим модели')
+    parser.add_argument('--instance_loss', type=float, default=0.0,
+                        help='Вес инстанс-лосса (L1 по офсетам к центроидам зубов). '
+                             '0 = выключено. При включении модель получает '
+                             'offset-голову (state_dict становится несовместим '
+                             'со старыми чекпоинтами).')
     parser.add_argument('--class_weight_mode', choices=['legacy', 'present'], default='legacy',
                         help='legacy (по умолчанию, как в оригинале): пустые классы получают '
                              'максимальный вес. present: веса только по классам, встречающимся '
@@ -872,6 +895,7 @@ def main():
         'debug_model': args.debug_model,
         'no_augment': args.no_augment,
         'class_weight_mode': args.class_weight_mode,
+        'instance_loss': args.instance_loss,
     }
 
     print("--- CONTINUING Training from Last Checkpoint (53 classes) ---")

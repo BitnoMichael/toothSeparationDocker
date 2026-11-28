@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -218,3 +219,32 @@ if __name__ == "__main__":
             }
     loss_all = Cal_Loss()(outputs, targets)
     print(loss_all)
+
+def instance_iou_metric(cluster_labels, gt_instances):
+    """IoU между предсказанными кластерами (инстансами зубов) и GT-инстансами.
+
+    Качество инстансной сегментации - то, за что в челлендже 3DTeethSeg'22
+    давали отдельный бал (TSA/TIR). Здесь: строится матрица IoU между
+    предсказанными кластерами и истинными инстансами, сопоставление делается
+    венгерским алгоритмом, берётся среднее IoU по сопоставленным парам.
+
+    Использует compute_mask_iou из этого же модуля.
+
+    Args:
+        cluster_labels: (N,) номера кластеров (0 = фон).
+        gt_instances: (N,) номера инстансов из GT (0 = фон).
+    Returns:
+        среднее IoU по сопоставленным парам (0.0, если нет инстансов).
+    """
+    cluster_labels = np.asarray(cluster_labels)
+    gt_instances = np.asarray(gt_instances)
+    pred_ids = [c for c in np.unique(cluster_labels) if c > 0]
+    gt_ids = [g for g in np.unique(gt_instances) if g > 0]
+    if not pred_ids or not gt_ids:
+        return 0.0
+    pred_masks = np.stack([(cluster_labels == c).astype(np.float32) for c in pred_ids], 0)
+    tgt_masks = np.stack([(gt_instances == g).astype(np.float32) for g in gt_ids], 0)
+    ious = compute_mask_iou(torch.from_numpy(pred_masks),
+                             torch.from_numpy(tgt_masks)).cpu().numpy()
+    row, col = linear_sum_assignment(-ious)
+    return float(ious[row, col].mean())

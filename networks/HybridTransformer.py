@@ -24,9 +24,17 @@ class TransformerBlock(nn.Module):
         return x
 
 class HybridPointTransformer(nn.Module):
-    def __init__(self, num_classes=53, d_model=256, nhead=4, debug=False):
+    def __init__(self, num_classes=53, d_model=256, nhead=4, debug=False,
+                 use_offset_head=False):
         super().__init__()
         self.debug = debug
+        # Необязательная offset-голова: предсказывает смещение каждой точки
+        # к центроиду её инстанса (зуба). По этим смещениям точки потом
+        # группируются в зубы (кластеризация -> постпроцессинг, подход
+        # TeethGNN/IGIP из челленджа 3DTeethSeg'22).
+        # По умолчанию выключена: тогда state_dict модели не меняется и
+        # совместим со всеми ранее сохранёнными чекпоинтами.
+        self.use_offset_head = use_offset_head
 
         self.sa1 = PointNetSetAbstraction(npoint=1024, radius=0.1, nsample=32, in_channel=3 + 6, mlp=[64, 64, 128],
                                           group_all=False, debug=self.debug)
@@ -52,6 +60,15 @@ class HybridPointTransformer(nn.Module):
             nn.Dropout(0.5),
             nn.Conv1d(128, num_classes, 1)
         )
+
+        self.offset_head = None
+        if use_offset_head:
+            self.offset_head = nn.Sequential(
+                nn.Conv1d(128, 128, 1, bias=False),
+                nn.BatchNorm1d(128),
+                nn.ReLU(inplace=True),
+                nn.Conv1d(128, 3, 1)
+            )
 
     def forward(self, pos, x):
         
@@ -80,5 +97,11 @@ class HybridPointTransformer(nn.Module):
         
         
         logits = self.seg_head(l0_points)
-        
-        return logits.permute(0, 2, 1)
+        logits = logits.permute(0, 2, 1)
+
+        if self.offset_head is not None:
+            # (B, 3, N) -> (B, N, 3)
+            offsets = self.offset_head(l0_points).permute(0, 2, 1)
+            return logits, offsets
+
+        return logits
