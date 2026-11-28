@@ -471,6 +471,60 @@ Train_kpconv.py:221      Train_Cust_DGCNN.py:147
 
 ---
 
+## Мёртвый код и дублирование (аудит 29.11.2026)
+
+Проверено статически: `ast`-разбор всех `.py` + поиск ссылок по всему репо.
+
+### Ни на кого не ссылается (кандидаты на удаление)
+
+| Файл | Строк | Комментарий |
+|---|---|---|
+| `utils/instanceloss.py` | 219 | loss для инстанс-сегментации; никем не импортируется |
+| `utils/read_gpu_free.py` | 49 | утилита мониторинга GPU |
+| `utils/gpu_memory_log.py` | 75 | вызывается только сам из себя |
+| `utils/creat_loggings.py` | 28 | то же |
+| `utils/complete_check.py` | 97 | проверка целостности датасета |
+| `utils/Flops_and_Params.py` + `networks/MeshSegNet.py` | 106 | счётчик FLOPs для MeshSegNet — этой модели нет в Table 2 |
+| `networks/TeethGnnPost_processing.py` | 65 | постпроцессинг TeethGNN, не подключён |
+| `networks/TransformerNet.py` + `dataloader/DataLoader_Transformer.py` | 369 | «ванильный Transformer» из Table 2, никем не импортируется |
+| `RarDataset.py` | 223 | менеджер исходного .rar-распространения датасета |
+| `ExploreSample.py`, `TestPackages.py` | 68 | черновые скрипты |
+| `Split_Data.py` | 69 | старый сплит (актуальный — `Split_Data_900.py`) |
+| `Train_Transformer.py` | 178 | **копия `Train_Hybrid.py`, но обучает `HybridPointTransformer`** |
+
+⚠️ Из-за последней строки **базовая линия «Transformer» из Table 2 не воспроизводима
+из этого кода**: `Train_Transformer.py` импортирует `networks.HybridTransformer`, а
+`networks/TransformerNet.py` не подключён ни к одному скрипту. Либо чинить, либо
+удалять — иначе в отчёте нельзя писать, что базовые линии воспроизведены.
+
+### Дублирование препроцессинга
+
+`dataloader/PreprocessingPaper.py` (общий модуль авторов) и
+`dataloader/DataLoader_HybridTransformer.py` (наш) реализуют **одно и то же**
+(чтение .obj/.json, ремаппинг FDI, нормализация, выборка точек, веса классов) —
+двумя независимыми копиями. Наша версия содержит исправления (детерминированный
+eval, безопасная elastic-дисторсия, сглаживание весов, разбиение по пациентам),
+а базовые модели (PointNet, PointNet++, DGCNN, KPConv) используют **старый**
+общий модуль: у них file-level сплит train-папки (утечка по пациенту) и веса без
+сглаживания. То есть базовые линии из Table 2 сейчас **несопоставимы** с нашим
+исправленным пайплайном.
+
+Ещё: `read_obj_file` определена 4 раза в 4 даталоадерах и **ни разу не
+вызывается** (у каждого своя `_read_obj_file`); флаг `binary` прокидывается во
+все скрипты, но в нашем даталоадере только записывается и никогда не читается;
+второй массив GT — `instances` — пайплайном не используется вообще (модель не
+получает инстанс-информацию).
+
+### Что не трогаем
+
+8 базовых `Train_*`/`Test_*` нужны для воспроизводимости Table 2;
+`Test_HybridByIndividual*.py` — поточечная оценка и визуализация, самый близкий
+к «paper-comparable» скрипт; `utils/elastic_distortion.py` — наш numpy-порт с
+переключателем `TP3D_USE_UPSTREAM=1` на настоящий `torch-points3d`.
+
+В репозитории также лежат 53 скомпилированных `.pyc` (536 КБ) под `__pycache__`
+в git — мусор, на обучение не влияет.
+
 ## Citation
 
 If you use this code or the HybridPointTransformer in your research, please cite the paper (bibtex to be added).
