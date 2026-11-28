@@ -61,6 +61,20 @@ FDI_CODES = ([0] + list(range(11, 19)) + list(range(21, 29)) + list(range(31, 39
 DECIDUOUS = set(range(51, 56)) | set(range(61, 66)) | set(range(71, 76)) | set(range(81, 86))
 # Полный набор валидных FDI-кодов (ровно те, что покрывает _remap_labels):
 # 0 + 11-18 + 21-28 + 31-38 + 41-48 + 51-55 + 61-65 + 71-75 + 81-85 = 53 кода.
+
+# Эталон из статьи Teeth3DS+ (arXiv 2210.06094), таблица "Technical Validation":
+# сколько СКАНОВ содержат каждый постоянный зуб, на 900 пациентов (по челюстям).
+# Если копия датасета полная и не модифицированная, сумма по сплитам train+validation+test
+# должна совпасть с этими числами ДО +/- нескольких процентов (расхождение = потерянные
+# или лишние сканы). Строк для молочных зубов (51-85) в таблице НЕТ - значит в официальной
+# разметке молочных зубов нет вообще, они идут как "gingiva"(0).
+OFFICIAL_SCANS_WITH_TOOTH = {
+    'upper': {11: 899, 12: 888, 13: 834, 14: 879, 15: 881, 16: 890, 17: 622, 18: 42,
+              21: 899, 22: 897, 23: 844, 24: 889, 25: 870, 26: 890, 27: 638, 28: 36},
+    'lower': {31: 897, 32: 900, 33: 883, 34: 881, 35: 878, 36: 882, 37: 682, 38: 47,
+              41: 898, 42: 898, 43: 886, 44: 891, 45: 870, 46: 889, 47: 681, 48: 46},
+}
+
 FDI_SET = (set([0]) | set(range(11, 19)) | set(range(21, 29)) | set(range(31, 39))
            | set(range(41, 49)) | set(range(51, 56)) | set(range(61, 66))
            | set(range(71, 76)) | set(range(81, 86)))
@@ -208,6 +222,9 @@ def run_classes_only(gt_dir, split, args):
     unknown_counts = defaultdict(float)
     n_unknown_scans = 0
     n_dec_scans = 0
+    scans_with = defaultdict(lambda: defaultdict(int))   # jaw -> FDI -> сканов с меткой
+    vertex_counts = []
+    bg_fracs = []
     n_dec_points = 0
     n_ok = 0
     per_jaw = defaultdict(lambda: {'scans': 0, 'dec_scans': 0, 'bg': 0.0, 'pts': 0.0})
@@ -225,9 +242,14 @@ def run_classes_only(gt_dir, split, args):
                 unknown_counts[int(i)] += int(c)
         if any(int(i) not in FDI_SET for i in ids):
             n_unknown_scans += 1
-        dec = np.isin(labels, list(DECIDUOUS))
         jaw = 'lower' if 'lower' in os.path.basename(jf).lower() else (
             'upper' if 'upper' in os.path.basename(jf).lower() else '?')
+        vertex_counts.append(int(labels.size))
+        bg_fracs.append(float((labels == 0).mean()))
+        for lb in np.unique(labels):
+            if int(lb) != 0:
+                scans_with[jaw][int(lb)] += 1
+        dec = np.isin(labels, list(DECIDUOUS))
         per_jaw[jaw]['scans'] += 1
         per_jaw[jaw]['pts'] += labels.size
         per_jaw[jaw]['bg'] += float((labels == 0).sum())
@@ -257,7 +279,17 @@ def run_classes_only(gt_dir, split, args):
         j = per_jaw[jaw]
         print(f"      {jaw:5s}: сканов {j['scans']:5d}, из них с молочными "
               f"{j['dec_scans']:4d}, доля фона {100 * j['bg'] / max(j['pts'], 1):.1f}%")
-    return counts
+    if vertex_counts:
+        vc = np.asarray(vertex_counts)
+        print(f"  вершин на скан: min {int(vc.min())} медиана {int(np.median(vc))} "
+              f"max {int(vc.max())}; сканов с вершин < 65536: "
+              f"{int((vc < 65536).sum())} (для них точки выбираются С ЗАМЕНОЙ -> "
+              f"дубликаты точек во входе сети)")
+    if bg_fracs:
+        bf = np.asarray(bg_fracs)
+        print(f"  доля фона в скане: средняя {bf.mean():.3f}, медиана "
+              f"{np.median(bf):.3f}, мин {bf.min():.3f}, макс {bf.max():.3f}")
+    return counts, scans_with
 
 
 def main():
@@ -277,6 +309,7 @@ def main():
     args = ap.parse_args()
 
     gt_counts = defaultdict(float)   # FDI -> точек (сумма по сплитам)
+    scans_with_total = defaultdict(lambda: defaultdict(int))  # jaw -> FDI -> сканов (по всем сплитам)
 
     for split in args.splits:
         # Счётчики по челюстям ОБНУЛЯЮТСЯ на каждом сплите: иначе блок
@@ -285,14 +318,17 @@ def main():
         jaw_counts = defaultdict(lambda: defaultdict(float))  # jaw -> FDI -> точек
         obj_dir = os.path.join(args.root, split, 'data')
         gt_dir = os.path.join(args.root, split, 'ground-truth')
-        if not os.path.isdir(obj_dir):
+        if not os.path.isdir(obj_dir) and not (args.classes_only and os.path.isdir(gt_dir)):
             print(f"\n=== {split}: папка {obj_dir} не найдена, пропускаю")
             continue
 
         if args.classes_only:
-            counts = run_classes_only(gt_dir, split, args)
+            counts, sw = run_classes_only(gt_dir, split, args)
             for c, v in counts.items():
                 gt_counts[c] += v
+            for jaw, codes in sw.items():
+                for code, n in codes.items():
+                    scans_with_total[jaw][code] += n
             continue
 
         all_cases = find_cases(obj_dir)
@@ -380,6 +416,29 @@ def main():
                 print(f"      {jaw:5s}: кейсов {len(fr):3d}, доля фона {fr.mean():.3f} "
                       f"(мин {fr.min():.3f}, макс {fr.max():.3f}), "
                       f"зубов с GT {n_teeth}, доля фона в точках {100 * jc.get(0, 0) / tot_j:.1f}%")
+
+    if scans_with_total:
+        print("\n=== СВЕРКА С ЭТАЛОНОМ (Teeth3DS+ arXiv 2210.06094, 900 пациентов) ===")
+        for jaw in sorted(scans_with_total):
+            exp = OFFICIAL_SCANS_WITH_TOOTH.get(jaw, {})
+            got = scans_with_total[jaw]
+            if not exp:
+                continue
+            ref_n = sum(exp.values())
+            n = sum(got.values())
+            print(f"  {jaw}: сканов с размеченным зубом {n} / эталон ~{ref_n} "
+                  f"(масштаб {n / ref_n:.3f})")
+            bad = []
+            for code in sorted(exp):
+                g, e = got.get(code, 0), exp[code]
+                ok = abs(g - e) <= max(5, 0.05 * e)
+                if not ok:
+                    bad.append(f"FDI {code}: {g} против {e}")
+            if bad:
+                print("    расхождения: " + "; ".join(bad))
+            else:
+                print("    все 16 постоянных зубов совпадают с эталоном (±5%)")
+        print("  Молочных зубов (51-85) в эталоне НЕТ - их отсутствие в разметке норма.")
 
     print("\n=== СВОДКА: точки по FDI-кодам (все разобранные сплиты) ===")
     for c in FDI_CODES:
