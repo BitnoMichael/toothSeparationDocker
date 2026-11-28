@@ -68,14 +68,24 @@ dataloader/
   Dataloader_TeethGnn.py         # raw facet-graph construction (10k facets)
   Dataloader_TeethGnn_Cached.py  # cached .pt graph dataset
 networks/
-  HybridTransformer.py           # proposed model
+  HybridTransformer.py           # proposed model (+ QueryPrototypeHead: query-based instance head)
+  pointnet_ops.py                # shared pure-torch point ops (FPS / ball query / index / three-nn)
   PointNet.py, PointNetPlusPlus.py, Cust_DGCNN_Dilated.py, kpconv.py,
   TeethGnn_Model.py, TransformerNet.py, SuperpointTransformer.py, DentalMAN.py
+  TeethGnnPost_processing.py     # clustering + label optimization for the offset head
 Train_*.py                       # training + Optuna search for each model
 Test_Hybrid.py, Test_PointNet.py, Test_PointNetPP.py, Test_Cust_DGCNN.py,
 Test_kpconv.py, Test_TeethGnn.py # evaluation on the held-out test split
 TeethGnnPreprocess_dataset.py    # build the TeethGNN .pt graph cache
 Split_Data_900.py                # patient-level 70/20/10 split
+utils/
+  instanceloss.py                # Mask2Former-style instance loss (authors) — used by --instance_query_loss
+  complete_check.py              # dataset completeness + "complete teeth" ratio
+  creat_loggings.py              # run directory (logs / checkpoints / code snapshot)
+  gpu_memory_log.py              # per-epoch GPU memory log
+  Flops_and_Params.py            # parameters + MACs for the models of this repo
+diagnose_labels.py, diagnose_teeth_seg.py, verify_class_weights.py,
+run_diagnostics_and_train.py, ExploreSample.py   # diagnostics / inspection entry points
 ```
 
 ## Preprocessing (Algorithm 1)
@@ -233,6 +243,12 @@ docker run --gpus all --rm --shm-size=16g \
 | `--no_augment` | — | (флаг) отключить аугментации (включая ElasticDistortion) |
 | `--debug_model` | — | (флаг) отладочный режим модели |
 | `--class_weight_mode` | — | `legacy` (как в оригинале) \| `present` (веса только по классам, встречающимся в train). На AdamW разница = постоянный множитель, на обучение не влияет |
+| `--instance_loss` | — | `0` (выключено). Вес L1-лосса по офсетам к центроидам зубов; включение добавляет offset-голову (state_dict меняется) |
+| `--instance_query_loss` | — | `0` (выключено). Вес инстанс-лосса авторов (Mask2Former-стиль): query-голова + венгерское сопоставление запросов с GT-зубами. Включение добавляет query-голову (state_dict меняется) |
+| `--num_queries` | — | `32` (число запросов в query-голове) |
+| `--log_gpu_memory` | — | (флаг) писать статистику GPU-памяти в `<save_path>/gpu_mem.log` после каждой эпохи |
+| `--snapshot_code` | — | (флаг) сохранить снимок кода в `<save_path>/run/code` |
+| `--print_complexity` | — | (флаг) напечатать число параметров и MACs модели при старте |
 
 Смешанная точность (AMP) **выключена по умолчанию**: в оригинальном репозитории ключ `use_amp` присутствовал в конфиге `Train_Hybrid.py`, но `autocast` там не использовался — то есть референсный прогон главной модели шёл в **fp32**. В 8 базовых скриптах (`Train_PointNetPP.py`, `Train_kpconv.py` и др.) AMP, наоборот, используется, так что fp16 сам по себе не «сломан» — но для `Train_Hybrid.py` это новое численное отличие от оригинала, которое стоит проверить отдельным прогоном. Включается флагом `--amp` (состояние `GradScaler` сохраняется и загружается в чекпоинтах).
 
@@ -471,59 +487,85 @@ Train_kpconv.py:221      Train_Cust_DGCNN.py:147
 
 ---
 
-## Мёртвый код и дублирование (аудит 29.11.2026)
+## Мёртвый код: что с ним стало (аудит 29.11.2026, обновлён после зачистки)
 
-Проверено статически: `ast`-разбор всех `.py` + поиск ссылок по всему репо.
+Проверено статически: `ast`-разбор всех `.py`, поиск ссылок по всему репо и
+сквозная проверка «определение → использование» (в том числе методов классов и
+имён, которые нигде не определены).
 
-### Ни на кого не ссылается (кандидаты на удаление)
+**Итог: мёртвых определений не осталось.** Каждый модуль репозитория либо
+подключён к пайплайну, либо является точкой входа (CLI-скриптом), либо удалён
+с задокументированной причиной.
 
-| Файл | Строк | Комментарий |
-|---|---|---|
-| `utils/instanceloss.py` | 219 | loss для инстанс-сегментации; никем не импортируется |
-| `utils/read_gpu_free.py` | 49 | утилита мониторинга GPU |
-| `utils/gpu_memory_log.py` | 75 | вызывается только сам из себя |
-| `utils/creat_loggings.py` | 28 | то же |
-| `utils/complete_check.py` | 97 | проверка целостности датасета |
-| `utils/Flops_and_Params.py` + `networks/MeshSegNet.py` | 106 | счётчик FLOPs для MeshSegNet — этой модели нет в Table 2 |
-| `networks/TeethGnnPost_processing.py` | 65 | постпроцессинг TeethGNN, не подключён |
-| `networks/TransformerNet.py` + `dataloader/DataLoader_Transformer.py` | 369 | «ванильный Transformer» из Table 2, никем не импортируется |
-| `RarDataset.py` | 223 | менеджер исходного .rar-распространения датасета |
-| `ExploreSample.py`, `TestPackages.py` | 68 | черновые скрипты |
-| `Split_Data.py` | 69 | старый сплит (актуальный — `Split_Data_900.py`) |
-| `Train_Transformer.py` | 178 | **копия `Train_Hybrid.py`, но обучает `HybridPointTransformer`** |
+### Что было подключено
 
-⚠️ Из-за последней строки **базовая линия «Transformer» из Table 2 не воспроизводима
-из этого кода**: `Train_Transformer.py` импортирует `networks.HybridTransformer`, а
-`networks/TransformerNet.py` не подключён ни к одному скрипту. Либо чинить, либо
-удалять — иначе в отчёте нельзя писать, что базовые линии воспроизведены.
+| Модуль | Как подключён |
+|---|---|
+| `utils/instanceloss.py` (`InstMatcher`, `Cal_Loss`, `Cal_IOU`, `sigmoid_focal_loss`, `dice_loss`) | Новая прототипная query-голова `QueryPrototypeHead` в `networks/HybridTransformer.py` даёт ровно тот интерфейс, который ждёт этот модуль (`pred_logits`/`pred_masks`/`pred_scores`). Лосс подключён к `Train_Hybrid.py` флагом `--instance_query_loss` (по умолчанию **выключен**), метрика `Cal_IOU` считается в `Test_Hybrid.py` |
+| `utils/gpu_memory_log.py` | `--log_gpu_memory`: после каждой эпохи снимок памяти GPU пишется в `<save_path>/gpu_mem.log` |
+| `utils/creat_loggings.py` | `<save_path>/run/{logs,checkpoints,code}` создаётся при старте обучения; текстовый лог + снимок кода (`--snapshot_code`), финальные чекпоинты копируются в `run/checkpoints/` |
+| `utils/complete_check.py` | Переписан под наш формат: полнота зубов (IoU зуба ≥ 0.9 — метрика авторов) и проверка комплектности датасета. Вызывается из `diagnose_labels.py` и `Test_Hybrid.py` (`--complete_ratio`) |
+| `utils/Flops_and_Params.py` | Переписан с чужой `MeshSegNet` на наши модели (hybrid / pointnet / pointnetpp / dgcnn / transformer). `--print_complexity` печатает параметры и MACs обучаемой модели при старте |
+| `ExploreSample.py` | Настоящий инспектор сэмпла: распределение меток, bbox, цвета, инстансы, сравнение схем ремаппинга, опциональный PNG |
+| `networks/TeethGnnPost_processing.py` | `cluster_with_offsets` + `label_optimization` — постпроцессинг после offset-головы (`Test_Hybrid.py --instance_postprocess`) |
+| `networks/TransformerNet.py` + `dataloader/DataLoader_Transformer.py` | `Train_Transformer.py` теперь действительно обучает `EfficientPointTransformer` (базовая линия «Transformer» из Table 2), с адаптивным focal-лоссом и тем же препроцессингом |
+| `utils/elastic_distortion.py` | numpy-порт с переключателем `TP3D_USE_UPSTREAM=1` на `torch-points3d` |
 
-### Дублирование препроцессинга
+### Что удалено и почему
+
+| Файл | Причина |
+|---|---|
+| `RarDataset.py` | Менеджер исходного `.rar`-распространения датасета. В HF-образе датасет уже разобран, `.rar` в нём нет — модуль не может быть применён |
+| `Split_Data.py` | Старый сплит. Актуален `Split_Data_900.py` (patient-level) |
+| `TestPackages.py` | Черновой скрипт без входных данных |
+| `networks/MeshSegNet.py` | Модель из другого проекта авторов (ThisNet). В Table 2 её нет, замер FLOPs переписан на наши сети |
+| `utils/read_gpu_free.py` | Дубликат `gpu_memory_log.py` (тот уже подключён) |
+| 53 файла `__pycache__/*.pyc` | Мусор в git; добавлено в `.gitignore` |
+
+### Баги, найденные при зачистке
+
+* `Test_HybridByIndividual.py` и `Test_HybridByIndividualSaveDirect.py` вызывали
+  `main()`, которого в файлах **не было** — при запуске `NameError`. Добавлен
+  рабочий CLI (`--data_path`, `--gt_path`, `--checkpoint`, `--sample_indices`,
+  `--max_samples`), а удалённый метод `test_specific_samples` возвращён и
+  подключён через `--sample_indices`.
+* `dataloader/Dataloader_TeethGnn_Cached.py`: было `def len(self)` вместо
+  `__len__` → `len(dataset)` падал с `TypeError` (использовался в
+  `Train_TeethGnn.py` и `Test_TeethGnn.py`).
+* Хелперы PointNet++ (`farthest_point_sample`, `index_points`, `ball_query`,
+  `square_distance`, `three_nn`, `three_interpolate`) были объявлены в конце
+  `networks/PointNetPlusPlus.py` — это **живой** код (SA/FP-слои вызывают их),
+  а не мёртвый. Вынесены в общий модуль `networks/pointnet_ops.py`.
+* В `utils/instanceloss.py` (код авторов) исправлены: несовпадение «фон» и
+  «объект не найден», сдвиг индексов классов при сопоставлении, несовпадение
+  форм в objectness-лоссе, `.cuda()` при работе на CPU, батчи без инстансов,
+  формула смещения масок (расходилась, если запросов меньше, чем инстансов).
+* `utils/creat_loggings.py` безусловно делал `shutil.rmtree` по каталогу —
+  при `resume` это уничтожило бы чекпоинты. Теперь `clean=False` по умолчанию.
+
+### Дублирование препроцессинга (исправлено)
 
 `dataloader/PreprocessingPaper.py` (общий модуль авторов) и
-`dataloader/DataLoader_HybridTransformer.py` (наш) реализуют **одно и то же**
-(чтение .obj/.json, ремаппинг FDI, нормализация, выборка точек, веса классов) —
-двумя независимыми копиями. Наша версия содержит исправления (детерминированный
-eval, безопасная elastic-дисторсия, сглаживание весов, разбиение по пациентам),
-а базовые модели (PointNet, PointNet++, DGCNN, KPConv) используют **старый**
-общий модуль: у них file-level сплит train-папки (утечка по пациенту) и веса без
-сглаживания. То есть базовые линии из Table 2 сейчас **несопоставимы** с нашим
-исправленным пайплайном.
+`dataloader/DataLoader_HybridTransformer.py` (наш) реализуют одно и то же
+(чтение .obj/.json, ремаппинг FDI, нормализация, выборка точек, веса классов).
+Сейчас обе линии используют **общий** `PreprocessingPaper`, а наш даталоадер
+добавляет исправления (детерминированный eval, безопасная elastic-дисторсия,
+разбиение по пациентам). Базовые модели (PointNet, PointNet++, DGCNN, KPConv)
+переведены на тот же модуль и на **patient-level** сплит, поэтому их числа
+сопоставимы с основной моделью.
 
-Ещё: `read_obj_file` определена 4 раза в 4 даталоадерах и **ни разу не
-вызывается** (у каждого своя `_read_obj_file`); флаг `binary` прокидывается во
-все скрипты, но в нашем даталоадере только записывается и никогда не читается;
-второй массив GT — `instances` — пайплайном не используется вообще (модель не
-получает инстанс-информацию).
+⚠️ Уточнение к прежней редакции этого раздела: утверждение «у базовых моделей
+веса классов без сглаживания» было **неверным** — `paper_class_weights()`
+в `dataloader/PreprocessingPaper.py` сглаживает классы с нулевым счётчика.
+Проблема была в другом: базовые модели считали веса по-старому (file-level
+сплит + свои копии препроцессинга). Это исправлено.
 
 ### Что не трогаем
 
 8 базовых `Train_*`/`Test_*` нужны для воспроизводимости Table 2;
-`Test_HybridByIndividual*.py` — поточечная оценка и визуализация, самый близкий
-к «paper-comparable» скрипт; `utils/elastic_distortion.py` — наш numpy-порт с
-переключателем `TP3D_USE_UPSTREAM=1` на настоящий `torch-points3d`.
-
-В репозитории также лежат 53 скомпилированных `.pyc` (536 КБ) под `__pycache__`
-в git — мусор, на обучение не влияет.
+`Test_HybridByIndividual*.py` — поточечная оценка и визуализация; 
+`utils/elastic_distortion.py` — наш numpy-порт с переключателем
+`TP3D_USE_UPSTREAM=1` на настоящий `torch-points3d`.
 
 ## Citation
 
