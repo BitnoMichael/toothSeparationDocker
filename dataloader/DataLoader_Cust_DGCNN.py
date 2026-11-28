@@ -15,8 +15,6 @@ from dataloader.PreprocessingPaper import (
 )
 
 
-def read_obj_file(obj_path):
-    return read_obj_features(obj_path)
 
 
 class ObjDataset(Dataset):

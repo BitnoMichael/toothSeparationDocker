@@ -23,9 +23,73 @@ class TransformerBlock(nn.Module):
         x = self.norm2(x + ff_output)
         return x
 
+class QueryPrototypeHead(nn.Module):
+    """Прототипная (query-based) голова инстанс-сегментации.
+
+    Даёт тот же интерфейс, которого ждёт код авторов
+    (utils/instanceloss.py, Mask2Former-стиль):
+        pred_logits : (B, Q, C+1) — логиты классов; последняя колонка = "объект не найден"
+        pred_masks  : (B, Q, P)   — логиты масок по точкам
+        pred_scores : (B, Q, 1)   — предсказание IoU маски (supervision по IoU)
+
+    Как устроено:
+      * каждый запрос q — обучаемый вектор query_emb[q];
+      * логит маски точки p: <query_emb[q], W * f_p>, где f_p — признаки точек
+        после FP1 (как в seg_head);
+      * логит класса запроса — агрегация семантических вероятностей точек,
+        взвешенных маской запроса (в лог-пространстве), плюс обучаемый
+        логит "объект не найден" для каждого запроса.
+
+    По умолчанию голова выключена: без неё state_dict модели не меняется и
+    совместим со всеми ранее сохранёнными чекпоинтами.
+    """
+
+    def __init__(self, in_channels=128, num_queries=32, num_classes=53,
+                 hidden=128, no_object_logit_init=2.0):
+        super().__init__()
+        self.num_queries = num_queries
+        self.num_classes = num_classes
+        self.proj = nn.Conv1d(in_channels, hidden, 1)
+        self.query_emb = nn.Parameter(torch.randn(num_queries, hidden) * 0.02)
+        self.no_object = nn.Parameter(
+            torch.full((num_queries,), float(no_object_logit_init)))
+        self.iou_head = nn.Sequential(
+            nn.Linear(hidden, 64),
+            nn.ReLU(inplace=True),
+            nn.Linear(64, 1),
+        )
+
+    def forward(self, feat, sem_probs):
+        """
+        Args:
+            feat: (B, C_in, P) — признаки точек.
+            sem_probs: (B, P, num_classes) — вероятности семантических классов.
+        Returns:
+            dict с 'pred_logits', 'pred_masks', 'pred_scores'.
+        """
+        b = feat.shape[0]
+        f = self.proj(feat)                                     # (B, H, P)
+        masks = torch.einsum('bhp,qh->bqp', f, self.query_emb)  # (B, Q, P) — логиты
+        m = masks.sigmoid()                                    # (B, Q, P) — вероятности
+
+        denom = m.sum(dim=-1, keepdim=True).clamp(min=1e-4)
+        agg = torch.einsum('bqp,bpc->bqc', m, sem_probs) / denom  # (B, Q, C)
+        # Работаем в лог-пространстве: sigmoid(log p) = p, поэтому вероятности
+        # из семантической головы остаются вероятностями, а не «логитами
+        # в диапазоне [0,1]» (иначе BCE-with-logits никогда не был бы уверен).
+        cls_logits = torch.log(agg.clamp(min=1e-6))
+        no_object = self.no_object.view(1, -1, 1).expand(b, -1, 1)  # (B, Q, 1)
+        logits = torch.cat([cls_logits, no_object], dim=-1)         # (B, Q, C+1)
+
+        q = self.query_emb.unsqueeze(0).expand(b, -1, -1)            # (B, Q, H)
+        scores = self.iou_head(q)                                   # (B, Q, 1)
+
+        return {'pred_logits': logits, 'pred_masks': masks, 'pred_scores': scores}
+
+
 class HybridPointTransformer(nn.Module):
     def __init__(self, num_classes=53, d_model=256, nhead=4, debug=False,
-                 use_offset_head=False):
+                 use_offset_head=False, use_query_head=False, num_queries=32):
         super().__init__()
         self.debug = debug
         # Необязательная offset-голова: предсказывает смещение каждой точки
@@ -71,6 +135,17 @@ class HybridPointTransformer(nn.Module):
             )
 
     def forward(self, pos, x):
+        """Совместимый с прежним API проход: (logits) или (logits, offsets)."""
+        logits, offsets, _ = self.forward_with_queries(pos, x)
+        if offsets is not None:
+            return logits, offsets
+        return logits
+
+    def forward_with_queries(self, pos, x):
+        """Полный проход. Возвращает (logits, offsets, query_out).
+
+        query_out = None, если query-голова выключена.
+        """
         
         
         l0_xyz = pos.permute(0, 2, 1)
@@ -99,9 +174,14 @@ class HybridPointTransformer(nn.Module):
         logits = self.seg_head(l0_points)
         logits = logits.permute(0, 2, 1)
 
+        offsets = None
         if self.offset_head is not None:
             # (B, 3, N) -> (B, N, 3)
             offsets = self.offset_head(l0_points).permute(0, 2, 1)
-            return logits, offsets
 
-        return logits
+        query_out = None
+        if self.query_head is not None:
+            sem_probs = torch.softmax(logits, dim=-1)          # (B, P, C)
+            query_out = self.query_head(l0_points, sem_probs)  # l0_points: (B, 128, P)
+
+        return logits, offsets, query_out

@@ -32,7 +32,9 @@ class TeethGNNDatasetCached(Dataset):
 
         print(f"Found {len(self.file_list)} pre-processed samples (augment={self._augment}).")
 
-    def len(self):
+    def __len__(self):
+        # В оригинале было `def len(self)` — это НЕ магический метод Python,
+        # поэтому len(dataset) падал с TypeError. Исправлено.
         return len(self.file_list)
 
     def _augment_data(self, data):

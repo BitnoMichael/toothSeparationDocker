@@ -9,7 +9,8 @@ from dataloader.DataLoader_HybridTransformer import ObjDataset
 from networks.HybridTransformer import HybridPointTransformer
 from networks.TeethGnnPost_processing import (cluster_with_offsets,
                                               label_optimization)
-from utils.instanceloss import instance_iou_metric
+from utils.instanceloss import instance_iou_metric, Cal_IOU
+from utils.complete_check import complete_check, summarize_tooth_ious
 
 DATASET_ROOT = './Dataset_900'
 
@@ -84,6 +85,9 @@ def get_args():
                    help='кластеризация точек в зубы по offset-голове + '
                         'label optimization + метрика качества инстансов')
     p.add_argument('--max_samples', type=int, default=0, help='0 = весь сплит')
+    p.add_argument('--complete_ratio', action='store_true',
+                   help='посчитать долю полностью сегментированных зубов '
+                        '(IoU зуба >= 0.9) — метрика авторов из utils/complete_check.py')
     return p.parse_args()
 
 
@@ -99,11 +103,18 @@ def main():
     if args.instance_postprocess and not has_offset_head:
         print("⚠️ В чекпоинте нет offset-головы -> инстанс-постпроцессинг отключён")
 
+    # Query-голова (инстанс-сегментация через запросы, лосс авторов).
+    has_query_head = any(k.startswith('query_head.') for k in state)
+    use_query_head = has_query_head
+    if has_query_head:
+        print("✅ В чекпоинте есть query-голова -> считаем Cal_IOU по запросам")
+
     model = HybridPointTransformer(
         num_classes=args.num_classes,
         d_model=args.d_model,
         nhead=args.nhead,
         use_offset_head=use_offset_head,
+        use_query_head=use_query_head,
     ).to(device)
     model.load_state_dict(state)
     model.eval()
@@ -146,6 +157,9 @@ def main():
 
     total_acc, total_miou, total_miou_present = 0.0, 0.0, 0.0
     total_inst_iou, n_inst = 0.0, 0
+    total_query_iou, n_query = 0.0, 0
+    cal_iou = Cal_IOU(bg_label=0, no_object_idx=args.num_classes) if use_query_head else None
+    tooth_records = []
     conf = torch.zeros(args.num_classes, args.num_classes, dtype=torch.long)
     rows = []
     count = 0
@@ -154,10 +168,10 @@ def main():
             if args.max_samples and count >= args.max_samples:
                 break
             pos, x, y = batch['pos'], batch['x'], batch['y']
-            if use_offset_head:
-                logits, offsets = model(pos, x)
+            if use_offset_head or use_query_head:
+                logits, offsets, query_out = model.forward_with_queries(pos, x)
             else:
-                logits = model(pos, x)
+                logits, offsets, query_out = model(pos, x), None, None
 
             acc, miou = compute_metrics_all_classes(logits, y, args.num_classes)
             acc_p, miou_p = compute_metrics_present(logits, y, args.num_classes)
@@ -169,6 +183,19 @@ def main():
             total_miou += miou
             total_miou_present += miou_p
             count += 1
+
+            # IoU инстансов по query-голове (инстанс-сегментация авторов).
+            if use_query_head and query_out is not None:
+                q_iou = float(cal_iou(query_out, y.to(device)))
+                total_query_iou += q_iou
+                n_query += 1
+
+            # Полнота зубов (метрика авторов: доля зубов с IoU >= 0.9).
+            if args.complete_ratio:
+                rec, _ = complete_check(y.reshape(-1).cpu().numpy(),
+                                        pred.cpu().numpy(),
+                                        num_classes=args.num_classes)
+                tooth_records.extend(rec)
 
             inst_iou = float('nan')
             if use_offset_head:
@@ -202,6 +229,14 @@ def main():
     print(f"Test mIoU (confusion):    {confusion_miou(conf, args.num_classes):.4f}")
     if n_inst:
         print(f"Instance IoU (кластеры):  {total_inst_iou / n_inst:.4f}")
+    if n_query:
+        print(f"Instance IoU (запросы):   {total_query_iou / n_query:.4f}")
+    if args.complete_ratio and tooth_records:
+        summ = summarize_tooth_ious(tooth_records)
+        print(f"Зубов всего:              {summ['n_teeth']}")
+        print(f"Средний IoU зуба:          {summ['mean_iou']:.4f}")
+        for key in sorted(k for k in summ if k.startswith('complete_ratio@')):
+            print(f"Полных зубов {key}:        {summ[key] * 100:.2f}%")
 
     os.makedirs(args.out_dir, exist_ok=True)
     with open(os.path.join(args.out_dir, 'Hybrid_test_results.txt'), 'w') as f:
@@ -211,6 +246,8 @@ def main():
         f.write(f"mIoU_confusion: {confusion_miou(conf, args.num_classes):.6f}\n")
         if n_inst:
             f.write(f"instance_iou: {total_inst_iou / n_inst:.6f}\n")
+        if n_query:
+            f.write(f"query_instance_iou: {total_query_iou / n_query:.6f}\n")
     with open(os.path.join(args.out_dir, 'Hybrid_test_results.csv'), 'w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(['sample', 'accuracy', 'mIoU_all53', 'mIoU_present',

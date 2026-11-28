@@ -48,6 +48,10 @@ import torch.nn.functional as F
 
 from dataloader.DataLoader_HybridTransformer import ObjDataset, patient_key
 from networks.HybridTransformer import HybridPointTransformer
+from utils.creat_loggings import creat_loggings
+from utils.gpu_memory_log import gpu_memory_log
+from utils.Flops_and_Params import describe_model
+from utils.instanceloss import Cal_Loss
 
 
 class FocalLoss(nn.Module):
@@ -164,11 +168,18 @@ class DentalSegmentationTrainer:
             y = batch['y'].to(self.device)
 
             with torch.set_grad_enabled(is_train), autocast(enabled=self.use_amp):
-                if self.use_instance_loss:
-                    outputs, offsets = model(pos, x)
+                if self.use_instance_loss or self.use_query_loss:
+                    outputs, offsets, query_out = model.forward_with_queries(pos, x)
                 else:
                     outputs = model(pos, x)
+                    offsets, query_out = None, None
                 loss = criterion(outputs.reshape(-1, self.config['num_classes']), y.reshape(-1))
+                if self.use_query_loss and query_out is not None:
+                    # Инстанс-лосс авторов (Mask2Former-стиль): венгерское
+                    # сопоставление запросов с GT-зубами + focal по классам +
+                    # dice/BCE по маскам + objectness по IoU.
+                    loss = loss + self.config['instance_query_loss'] * self.query_criterion(
+                        query_out, y)
                 if self.use_instance_loss and 'offsets' in batch:
                     # Офсеты к центроидам инстансов (зубов). Ошибка считается
                     # только по точкам зубов: у фона офсет не определён.
@@ -287,7 +298,24 @@ class DentalSegmentationTrainer:
         print(f"🔁 Loading checkpoint: {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
 
-        self.model.load_state_dict(checkpoint['model_state_dict'])
+        sd = checkpoint['model_state_dict']
+        # Query-голова (и offset-голова) появились позже основной модели:
+        # в старых чекпоинтах их весов нет -> грузим строго, но с strict=False
+        # для отсутствующих НОВЫХ голов, иначе resume невозможен.
+        missing = [k for k in sd.keys()]
+        own = set(self.model.state_dict().keys())
+        extra = [k for k in missing if k not in own]
+        absent = [k for k in own if k not in sd]
+        if extra or absent:
+            print(f"⚠️ Чекпоинт не полностью совпадает с моделью: "
+                  f"в чекпоинте лишнего {len(extra)}, в модели нет {len(absent)} "
+                  f"-> грузим с strict=False (совпавшие веса берутся как есть)")
+            if absent:
+                print(f"    Не загружено (нет в чекпоинте): {absent[:6]}"
+                      f"{' ...' if len(absent) > 6 else ''}")
+            self.model.load_state_dict(sd, strict=False)
+        else:
+            self.model.load_state_dict(sd)
         print("✅ Model weights loaded successfully")
 
         # --- сравнимость порога early stopping ------------------------------
@@ -341,16 +369,39 @@ class DentalSegmentationTrainer:
 
     def _initialize_components(self, dataset, load_checkpoint=True):
         self.use_instance_loss = float(self.config.get('instance_loss', 0.0)) > 0.0
+        self.use_query_loss = float(self.config.get('instance_query_loss', 0.0)) > 0.0
+        self.query_criterion = None
+        if self.use_query_loss:
+            # query-голова: Q запросов -> маски/классы; лосс авторов
+            # (utils/instanceloss.py). Фон = класс 0 (дёсны),
+            # "объект не найден" = последняя колонка (53).
+            self.query_criterion = Cal_Loss(bg_label=0,
+                                            no_object_idx=self.config['num_classes'])
         self.model = HybridPointTransformer(
             num_classes=self.config['num_classes'],
             d_model=self.config['d_model'],
             nhead=self.config['nhead'],
             debug=self.config.get('debug_model', False),
-            use_offset_head=self.use_instance_loss
+            use_offset_head=self.use_instance_loss,
+            use_query_head=self.use_query_loss,
+            num_queries=int(self.config.get('num_queries', 32)),
         ).to(self.device)
         if self.use_instance_loss:
             print(f"✅ Offset-голова включена (инстанс-лосс, "
                   f"lambda={self.config['instance_loss']})")
+
+        # Сложность модели (параметры + MACs). Раньше для этого лежал
+        # неработающий utils/Flops_and_Params.py (он мерил чужую MeshSegNet).
+        if self.config.get('print_complexity'):
+            try:
+                n = int(self.config.get('num_points', 65536))
+                dummy_pos = torch.zeros(1, 3, n, device=self.device)
+                dummy_x = torch.zeros(1, 6, n, device=self.device)
+                info = describe_model(self.model, (dummy_pos, dummy_x))
+                print(f"✅ Сложность модели: параметров {info['params']:,}"
+                      + (f", MACs {info['macs_g']:.3f} G" if info['macs_g'] else ""))
+            except Exception as exc:
+                print(f"⚠️ не удалось посчитать сложность модели: {exc}")
 
         # Окно усреднения running-статистик BatchNorm (см. _bn_recalibrate).
         bn_momentum = self.config.get('bn_momentum', 0.01)
@@ -600,6 +651,16 @@ class DentalSegmentationTrainer:
         val_loader = DataLoader(val_dataset, batch_size=self.config['batch_size'], sampler=val_sampler,
                                 num_workers=self.config['num_workers'], pin_memory=False, drop_last=True)
 
+        # Каталог запуска: текстовый лог + (по флагу) снимок кода.
+        # Раньше в репозитории лежала неиспользуемая utils/creat_loggings.py —
+        # теперь она действительно подключена к пайплайну.
+        self.run_logger, self.run_log_dir, self.run_ckpt_dir = creat_loggings(
+            self.config['save_path'], experiment_name='run',
+            clean=False,  # ничего не удаляем: запуск может быть resume-ом
+            copy_code=bool(self.config.get('snapshot_code', False)))
+        self.run_logger.info('Запуск обучения: save_path=%s, device=%s, epochs=%s',
+                             self.config['save_path'], self.device, self.config['epochs'])
+
         log_file = os.path.join(self.config['save_path'], 'training_log.csv')
         header = ['Epoch', 'Train_Loss', 'Train_Acc', 'Train_mIoU',
                   'Val_Loss', 'Val_Acc', 'Val_mIoU', 'Val_mIoU_EMA',
@@ -733,6 +794,14 @@ class DentalSegmentationTrainer:
                 torch.save(self._state(epoch), backup_path)
                 print(f"💾 Backup saved: {backup_path}")
 
+            # Лог потребления GPU-памяти (флаг --log_gpu_memory).
+            # Раньше utils/gpu_memory_log.py лежал в репозитории мёртвым.
+            if self.config.get('log_gpu_memory'):
+                try:
+                    gpu_memory_log(os.path.join(self.config['save_path'], 'gpu_mem.log'))
+                except Exception as exc:  # логирование не должно ронять обучение
+                    print(f"⚠️ gpu_memory_log: {exc}")
+
             if self.early_stop_counter >= self.patience:
                 if (epoch + 1) < self.min_epochs:
                     if not self._min_epochs_warned:
@@ -748,6 +817,22 @@ class DentalSegmentationTrainer:
         print(f"Final best validation mIoU (raw): {self.best_miou:.4f}")
         print(f"Final best validation mIoU (EMA): {self.best_score:.4f}")
         print(f"Training completed from epoch {start_epoch + 1} to {self.config['epochs']}")
+
+        # Копируем итоговые чекпоинты в каталог запуска (<save_path>/run/checkpoints),
+        # чтобы результат лежал рядом с логом и снимком кода.
+        for name in ('checkpoint_best.pth', 'checkpoint_last.pth'):
+            src = os.path.join(self.config['save_path'], name)
+            if os.path.exists(src):
+                try:
+                    shutil.copy2(src, os.path.join(self.run_ckpt_dir, name))
+                except Exception as exc:
+                    print(f"⚠️ не удалось скопировать {name} в run/checkpoints: {exc}")
+        if hasattr(self, 'run_logger'):
+            self.run_logger.info('Обучение завершено. best(raw)=%.4f best(EMA)=%.4f',
+                                 self.best_miou, self.best_score)
+            for h in list(self.run_logger.handlers):
+                h.close()
+                self.run_logger.removeHandler(h)
 
 
 def get_args():
@@ -830,11 +915,27 @@ def get_args():
                              '0 = выключено. При включении модель получает '
                              'offset-голову (state_dict становится несовместим '
                              'со старыми чекпоинтами).')
+    parser.add_argument('--instance_query_loss', type=float, default=0.0,
+                        help='Вес инстанс-лосса авторов (Mask2Former-стиль: '
+                             'запросы + венгерское сопоставление). 0 = выключено. '
+                             'При включении модель получает query-голову '
+                             '(state_dict становится несовместим со старыми '
+                             'чекпоинтами).')
+    parser.add_argument('--num_queries', type=int, default=32,
+                        help='Число запросов (instance queries) в query-голове')
     parser.add_argument('--class_weight_mode', choices=['legacy', 'present'], default='legacy',
                         help='legacy (по умолчанию, как в оригинале): пустые классы получают '
                              'максимальный вес. present: веса только по классам, встречающимся '
                              'в train. На AdamW разница = постоянный множитель, на обучение '
                              'не влияет (см. _compute_label_weights).')
+    parser.add_argument('--log_gpu_memory', action='store_true',
+                        help='После каждой эпохи писать статистику GPU-памяти в '
+                             '<save_path>/gpu_mem.log (utils/gpu_memory_log.py)')
+    parser.add_argument('--snapshot_code', action='store_true',
+                        help='Сохранить снимок кода в <save_path>/run/code (utils/creat_loggings.py)')
+    parser.add_argument('--print_complexity', action='store_true',
+                        help='На старте напечатать число параметров и MACs модели '
+                             '(utils/Flops_and_Params.py)')
     return parser.parse_args()
 
 
@@ -896,6 +997,11 @@ def main():
         'no_augment': args.no_augment,
         'class_weight_mode': args.class_weight_mode,
         'instance_loss': args.instance_loss,
+        'instance_query_loss': args.instance_query_loss,
+        'num_queries': args.num_queries,
+        'log_gpu_memory': args.log_gpu_memory,
+        'snapshot_code': args.snapshot_code,
+        'print_complexity': args.print_complexity,
     }
 
     print("--- CONTINUING Training from Last Checkpoint (53 classes) ---")

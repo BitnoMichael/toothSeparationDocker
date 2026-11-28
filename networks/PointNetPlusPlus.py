@@ -2,6 +2,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from networks.pointnet_ops import (
+    ball_query,
+    farthest_point_sample,
+    index_points,
+    three_interpolate,
+    three_nn,
+)
+
 
 class PointNetSetAbstraction(nn.Module):
     def __init__(self, npoint, radius, nsample, in_channels, mlp):
@@ -160,144 +168,3 @@ class PointNetPlusPlus(nn.Module):
 
         return net
 
-    def get_loss(self, pred, target, smoothing=True):
-        target = target.contiguous().view(-1)
-        if smoothing:
-            eps = 0.2
-            n_class = pred.size(1)
-            pred = pred.transpose(1, 2).contiguous().view(-1, n_class)
-            one_hot = torch.zeros_like(pred).scatter(1, target.view(-1, 1), 1)
-            one_hot = one_hot * (1 - eps) + (1 - one_hot) * eps / (n_class - 1)
-            log_prb = F.log_softmax(pred, dim=1)
-            loss = -(one_hot * log_prb).sum(dim=1).mean()
-        else:
-            pred = pred.transpose(1, 2).contiguous().view(-1, pred.size(1))
-            loss = F.cross_entropy(pred, target)
-        return loss
-
-
-# Helper functions
-def farthest_point_sample(xyz, npoint):
-    """
-    xyz: [B, 3, N]
-    Returns: [B, npoint]
-    """
-    B, _, N = xyz.shape
-    device = xyz.device
-    centroids = torch.zeros(B, npoint, dtype=torch.long, device=device)
-    distance = torch.ones(B, N, device=device) * 1e10
-    farthest = torch.randint(0, N, (B,), device=device)
-    batch_indices = torch.arange(B, device=device)
-
-    for i in range(npoint):
-        centroids[:, i] = farthest
-        centroid = xyz[batch_indices, :, farthest].unsqueeze(-1)  # [B, 3, 1]
-        dist = torch.sum((xyz - centroid) ** 2, dim=1)  # [B, N]
-        mask = dist < distance
-        distance[mask] = dist[mask]
-        farthest = torch.argmax(distance, dim=1)
-    return centroids
-
-
-def index_points(points, idx):
-    """
-    points: [B, C, N]
-    idx: [B, S] or [B, S, K]
-    Returns: [B, C, S] or [B, C, S, K]
-    """
-    device = points.device
-    B, C, N = points.shape
-    idx_shape = idx.shape
-    # print(f"index_points: points shape: {points.shape}, idx shape: {idx.shape}")
-    idx = idx.reshape(B, -1)  # Flatten idx to [B, S] or [B, S*K]
-    # print(f"index_points: idx after reshape shape: {idx.shape}")
-    batch_indices = torch.arange(B, device=device).view(B, 1).expand(B, idx.size(1))
-    # print(f"index_points: batch_indices shape: {batch_indices.shape}")
-    new_points = points[batch_indices, :, idx]  # [B, S or S*K, C]
-    # print(f"index_points: new_points after indexing shape: {new_points.shape}")
-    if len(idx_shape) == 3:  # If idx was [B, S, K]
-        new_points = new_points.reshape(B, idx_shape[1], idx_shape[2], C).permute(0, 3, 1, 2)  # [B, C, S, K]
-    else:  # If idx was [B, S]
-        new_points = new_points.permute(0, 2, 1)  # [B, C, S]
-    # print(f"index_points: new_points final shape: {new_points.shape}")
-    return new_points
-
-
-def ball_query(new_xyz, xyz, radius, nsample):
-    """
-    new_xyz: [B, 3, npoint]
-    xyz: [B, 3, N]
-    Returns: [B, npoint, nsample]
-    """
-    B, C, npoint = new_xyz.shape
-    _, _, N = xyz.shape
-    assert C == 3, f"Expected 3 channels, got {C}"
-    # print(f"ball_query: new_xyz shape: {new_xyz.shape}, xyz shape: {xyz.shape}")
-    sqrdists = square_distance(new_xyz, xyz)  # [B, npoint, N]
-    # print(f"ball_query: sqrdists shape: {sqrdists.shape}")
-    device = sqrdists.device
-
-    group_idx = torch.arange(N, device=device).view(1, 1, N).repeat(B, npoint, 1)  # [B, npoint, N]
-    # print(f"ball_query: group_idx initial shape: {group_idx.shape}")
-    mask = sqrdists > radius ** 2
-    group_idx[mask] = N  # Mark out-of-range points
-    group_idx = group_idx.sort(dim=-1)[0][:, :, :nsample]  # Take closest nsample points
-    # print(f"ball_query: group_idx after sort shape: {group_idx.shape}")
-
-    mask = group_idx == N
-    if mask.any():
-        random_idx = torch.randint(0, N, (B, npoint, nsample), device=device)
-        group_idx[mask] = random_idx[mask]
-    # print(f"ball_query: group_idx final shape: {group_idx.shape}")
-
-    return group_idx
-
-
-def square_distance(src, dst):
-    """
-    src: [B, C, N1] (xyz1)
-    dst: [B, C, N2] (xyz2)
-    Returns: [B, N1, N2]
-    """
-    B, C, N1 = src.shape
-    _, _, N2 = dst.shape
-    assert C == 3, f"Expected 3 channels, got {C}"
-    # print(f"square_distance: src shape: {src.shape}, dst shape: {dst.shape}")
-
-    src_expanded = src.unsqueeze(3)  # [B, C, N1, 1]
-    dst_expanded = dst.unsqueeze(2)  # [B, C, 1, N2]
-    # print(f"square_distance: src_expanded shape: {src_expanded.shape}, dst_expanded shape: {dst_expanded.shape}")
-
-    diff = src_expanded - dst_expanded  # [B, C, N1, N2]
-    # print(f"square_distance: diff shape: {diff.shape}")
-    dist = torch.sum(diff ** 2, dim=1)  # [B, N1, N2]
-    # print(f"square_distance: dist shape: {dist.shape}")
-    return dist
-
-
-def three_nn(xyz1, xyz2):
-    """
-    xyz1: [B, 3, N1]
-    xyz2: [B, 3, N2]
-    Returns: dists [B, N1, k], idx [B, N1, k], where k = min(3, N2)
-    """
-    dists = square_distance(xyz1, xyz2)  # [B, N1, N2]
-    N2 = xyz2.shape[2]
-    k = min(3, N2)  # Use the smaller of 3 or N2
-    dists, idx = dists.topk(k, dim=-1, largest=False)  # [B, N1, k], [B, N1, k]
-    return dists, idx
-
-
-def three_interpolate(points, idx, weights):
-    """
-    points: [B, C, N2]
-    idx: [B, N1, k]
-    weights: [B, N1, k]
-    Returns: [B, C, N1]
-    """
-    # print(f"three_interpolate: points shape: {points.shape}, idx shape: {idx.shape}, weights shape: {weights.shape}")
-    grouped_points = index_points(points, idx)  # [B, C, N1, k]
-    # print(f"three_interpolate: grouped_points shape: {grouped_points.shape}")
-    result = torch.sum(grouped_points * weights.unsqueeze(1), dim=3)  # [B, C, N1]
-    # print(f"three_interpolate: result shape: {result.shape}")
-    return result

@@ -55,6 +55,8 @@ from collections import defaultdict
 
 import numpy as np
 
+from utils.complete_check import check_dataset_completeness, format_completeness_report
+
 FDI_CODES = ([0] + list(range(11, 19)) + list(range(21, 29)) + list(range(31, 39))
              + list(range(41, 49)) + list(range(51, 56)) + list(range(61, 66))
              + list(range(71, 76)) + list(range(81, 86)))
@@ -321,6 +323,14 @@ def main():
         if not os.path.isdir(obj_dir) and not (args.classes_only and os.path.isdir(gt_dir)):
             print(f"\n=== {split}: папка {obj_dir} не найдена, пропускаю")
             continue
+
+        # Комплектность датасета: каждому .obj есть .json, число вершин
+        # совпадает с числом меток, все FDI-коды известны.
+        # (Раньше эта проверка жила в неиспользуемом utils/complete_check.py
+        #  в виде скрипта с .ply и жёстко зашитыми путями.)
+        report = check_dataset_completeness(obj_dir, gt_dir,
+                                            check_geometry=not args.classes_only)
+        print("\n" + format_completeness_report(report, split=split))
 
         if args.classes_only:
             counts, sw = run_classes_only(gt_dir, split, args)

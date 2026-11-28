@@ -62,22 +62,3 @@ class PointNetSegmentation(nn.Module):
 
         return net.transpose(2, 1)  # [B, num_classes, N]
 
-    def get_loss(self, pred, target, smoothing=True):
-        """Calculate cross entropy loss with label smoothing"""
-        target = target.contiguous().view(-1)
-
-        if smoothing:
-            eps = 0.2
-            n_class = pred.size(1)
-
-            pred = pred.transpose(1, 2).contiguous().view(-1, n_class)  # [B*N, num_classes]
-            one_hot = torch.zeros_like(pred).scatter(1, target.view(-1, 1), 1)
-            one_hot = one_hot * (1 - eps) + (1 - one_hot) * eps / (n_class - 1)
-            log_prb = F.log_softmax(pred, dim=1)
-
-            loss = -(one_hot * log_prb).sum(dim=1).mean()
-        else:
-            pred = pred.transpose(1, 2).contiguous().view(-1, pred.size(1))
-            loss = F.cross_entropy(pred, target)
-
-        return loss

@@ -1,4 +1,6 @@
 import os
+import argparse
+
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, Subset
@@ -265,19 +267,25 @@ class PerSampleAccuracyTester:
 
         return all_accuracies, mean_accuracy
 
+
     def test_specific_samples(self, checkpoint_path, sample_indices,
                               accuracy_file_path='./specific_sample_accuracies.txt',
                               visualize_samples=True):
         """
-        Test specific samples by their indices, including filename in output.
+        Прогнать модель по конкретным индексам датасета (отладка «а что
+        модель видит на этом скане?»). Метод присутствовал в оригинальном
+        репозитории авторов, но не был вызван ни из одного места — то есть
+        оставался мёртвым кодом. Теперь он доступен через
+        `--sample_indices 0 17 42` в CLI этого файла.
 
         Parameters:
-        - sample_indices: List of sample indices to test
+        - checkpoint_path: путь к чекпоинту.
+        - sample_indices: список индексов сэмплов.
+        - accuracy_file_path: куда сохранять accuracies.
+        - visualize_samples: рисовать ли визуализации.
         """
-        # Load model
         self.load_model(checkpoint_path)
 
-        # Load dataset
         dataset = ObjDataset(
             obj_dir=self.config['data_path'],
             json_dir=self.config['gt_path'],
@@ -287,11 +295,9 @@ class PerSampleAccuracyTester:
             num_classes=self.config['num_classes']
         )
 
-        # Create visualization directory
         vis_dir = os.path.join(os.path.dirname(accuracy_file_path), 'specific_sample_visualizations')
         os.makedirs(vis_dir, exist_ok=True)
 
-        # Open file to write accuracies with filenames
         with open(accuracy_file_path, 'w') as acc_file:
             acc_file.write("# Sample Index, Filename, Accuracy\n")
 
@@ -302,37 +308,30 @@ class PerSampleAccuracyTester:
                 print(f"Warning: Sample index {sample_idx} is out of range. Skipping.")
                 continue
 
-            # Get single sample
             sample = dataset[sample_idx]
             pos = sample['pos'].unsqueeze(0).to(self.device)
             x = sample['x'].unsqueeze(0).to(self.device)
             y = sample['y'].unsqueeze(0).to(self.device)
 
-            # Get prediction
             with torch.no_grad():
                 outputs = self.model(pos, x)
                 accuracy = self.compute_sample_metrics(outputs, y)
 
-            # Store accuracy
             all_accuracies.append(accuracy)
 
-            # Extract filename from dataset
             obj_file = dataset.obj_files[sample_idx]
             sample_name = os.path.basename(obj_file)
 
-            # Write to file: index, filename, accuracy
             with open(accuracy_file_path, 'a') as acc_file:
                 acc_file.write(f"{sample_idx}, {sample_name}, {accuracy:.6f}\n")
 
             print(f"Sample {sample_idx} ({sample_name}): {accuracy:.6f}")
 
-            # Visualize sample
             if visualize_samples:
                 vis_path = os.path.join(vis_dir, f'{sample_name.replace(".obj", "_visualization.png")}')
                 print(f"Visualizing sample {sample_idx} ({sample_name})...")
                 self.visualize_single_sample(sample_idx, dataset, save_path=vis_path)
 
-        # Calculate and append summary statistics
         if all_accuracies:
             mean_accuracy = np.mean(all_accuracies)
             std_accuracy = np.std(all_accuracies)
@@ -355,39 +354,78 @@ class PerSampleAccuracyTester:
         return all_accuracies
 
 
-def main():
-    config = {
-        'data_path': os.environ.get('DATA_PATH', './Dataset_600/test_data/data'),
-        'gt_path': os.environ.get('GT_PATH', './Dataset_600/test_data/ground-truth'),
-        'checkpoint_path': './checkpoints/HybridTransformer_Final_6D_600_try4/final_hybrid_6D_model.pth',
+def build_config(args):
+    """Собирает config из аргументов командной строки."""
+    return {
+        'data_path': args.data_path,
+        'gt_path': args.gt_path,
+        'checkpoint_path': args.checkpoint,
         'device': torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
-        'num_classes': 35,
+        'num_classes': args.num_classes,
         'binary': False,
-        'num_workers': 4,
-        'num_points': 65536,
+        'num_workers': args.num_workers,
+        'num_points': args.num_points,
         'batch_size': 1,
-        'd_model': 256,
-        'nhead': 4,
+        'd_model': args.d_model,
+        'nhead': args.nhead,
     }
 
+
+def parse_args():
+    p = argparse.ArgumentParser(
+        description='Покомпонентная точность HybridPointTransformer по сэмплам '
+                    '(визуализация + accuracies).')
+    p.add_argument('--data_path', default='./Dataset_900/test/data',
+                   help='папка с .obj (по умолчанию test-набор, 180 сканов)')
+    p.add_argument('--gt_path', default='./Dataset_900/test/ground-truth',
+                   help='папка с .json разметкой')
+    p.add_argument('--checkpoint', required=True,
+                   help='путь к чекпоинту (например checkpoint_best.pth)')
+    p.add_argument('--num_classes', type=int, default=53,
+                   help='число классов: 53 для FDI-схемы, 35 — как у авторов')
+    p.add_argument('--num_points', type=int, default=65536)
+    p.add_argument('--num_workers', type=int, default=4)
+    p.add_argument('--d_model', type=int, default=256)
+    p.add_argument('--nhead', type=int, default=4)
+    p.add_argument('--max_samples', type=int, default=10,
+                   help='сколько сэмплов прогнать в режиме «все подряд»')
+    p.add_argument('--sample_indices', type=int, nargs='*', default=None,
+                   help='если задано — прогнать только эти индексы '
+                        '(активирует метод test_specific_samples)')
+    p.add_argument('--out', default='./test_results/sample_accuracies_with_filenames.txt',
+                   help='куда сохранять accuracies')
+    p.add_argument('--no_visualize', action='store_true',
+                   help='не сохранять png-визуализации')
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+    config = build_config(args)
     tester = PerSampleAccuracyTester(config)
 
-    # Test samples with filenames and visualizations
+    if args.sample_indices:
+        print(f"Проверяю конкретные сэмплы: {args.sample_indices}")
+        tester.test_specific_samples(
+            checkpoint_path=config['checkpoint_path'],
+            sample_indices=args.sample_indices,
+            accuracy_file_path=args.out,
+            visualize_samples=not args.no_visualize,
+        )
+        return
+
     print("Testing samples with filenames and saving individual accuracies...")
     all_accuracies, mean_acc = tester.test_all_samples_and_save(
         checkpoint_path=config['checkpoint_path'],
-        accuracy_file_path='./test_results/sample_accuracies_with_filenames.txt',
-        max_samples=1000,
-        visualize_samples=True,
+        accuracy_file_path=args.out,
+        max_samples=args.max_samples,
+        visualize_samples=not args.no_visualize,
         visualization_interval=1  # Visualize every sample
     )
 
     print(f"\nTesting completed! Mean accuracy: {mean_acc:.6f}")
-    print("All visualizations have been saved to the 'sample_visualizations' folder.")
-    print("No figures were displayed - you can check the saved PNG files directly.")
-
 
 if __name__ == "__main__":
-    # Add this line to ensure matplotlib doesn't try to display figures
+    # Не показывать окна matplotlib — только сохранённые PNG.
     plt.ioff()
     main()
