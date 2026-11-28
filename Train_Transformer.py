@@ -2,35 +2,20 @@ import os
 
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import SubsetRandomSampler
 from torch.utils.data import DataLoader
 from torch.cuda.amp import GradScaler, autocast
 from tqdm import tqdm
-import torch.nn.functional as F
 
 # Import your custom modules
-from dataloader.DataLoader_HybridTransformer import ObjDataset
-from networks.HybridTransformer import HybridPointTransformer
+from dataloader.DataLoader_Transformer import DentalDataset
+from networks.TransformerNet import EfficientPointTransformer, AdaptiveFocalLoss
+from dataloader.PreprocessingPaper import (paper_split, patient_groups,
+                                           paper_class_weights)
 
 
 
-class FocalLoss(nn.Module):
-    def __init__(self, gamma=2.0, alpha=None, reduction='mean'):
-        super().__init__()
-        self.gamma = gamma
-        self.alpha = alpha
-        self.reduction = reduction
-
-    def forward(self, inputs, targets):
-        ce_loss = F.cross_entropy(inputs, targets, reduction='none')
-        pt = torch.exp(-ce_loss)
-        focal_loss = (1 - pt) ** self.gamma * ce_loss
-        if self.alpha is not None:
-            alpha_t = self.alpha[targets]
-            focal_loss = alpha_t * focal_loss
-        return focal_loss.mean()
 
 
 class DentalSegmentationTrainer:
@@ -68,7 +53,8 @@ class DentalSegmentationTrainer:
 
             with torch.set_grad_enabled(is_train):
                 with autocast(enabled=self.config['use_amp']):
-                    outputs = model(pos, x)
+                    # EfficientPointTransformer принимает только координаты
+                    outputs = model(pos)
                     loss = criterion(outputs.reshape(-1, self.config['num_classes']), y.reshape(-1))
 
             if i == 0 and self.config.get('debug_model', False):
@@ -88,19 +74,24 @@ class DentalSegmentationTrainer:
         return {'loss': total_loss / len(loader), 'accuracy': total_acc / len(loader), 'mIoU': total_iou / len(loader)}
 
     def train(self):
-        dataset = ObjDataset(
+        dataset = DentalDataset(
             obj_dir=self.config['data_path'],
             json_dir=self.config['gt_path'],
             num_points=self.config['num_points'],
             augment=True,
-            binary=self.config['binary'],
-            num_classes=self.config['num_classes']
         )
 
-        indices = list(range(len(dataset)))
-        np.random.shuffle(indices)
-        split = int(np.floor(self.config['val_split'] * len(dataset)))
-        train_indices, val_indices = indices[split:], indices[:split]
+        # Сплит ПО ПАЦИЕНТАМ (иначе обе челюсти одного case попадают и в
+        # train, и в val -> утечка по пациенту и завышенная метрика).
+        train_idx, val_idx, _ = paper_split(
+            len(dataset),
+            train_ratio=1 - self.config['val_split'] - self.config['test_split'],
+            val_ratio=self.config['val_split'],
+            test_ratio=self.config['test_split'],
+            seed=self.config.get('seed', 42),
+            groups=patient_groups(dataset))
+        train_indices = train_idx.tolist()
+        val_indices = val_idx.tolist()
 
         train_sampler = SubsetRandomSampler(train_indices)
         val_sampler = SubsetRandomSampler(val_indices)
@@ -110,15 +101,29 @@ class DentalSegmentationTrainer:
         val_loader = DataLoader(dataset, batch_size=self.config['batch_size'], sampler=val_sampler,
                                 num_workers=self.config['num_workers'], pin_memory=True)
 
-        model = HybridPointTransformer(
+        # Настоящая базовая линия "Transformer" из Table 2:
+        # networks/TransformerNet.py -> EfficientPointTransformer.
+        # Раньше здесь стоял HybridPointTransformer, т.е. строку из статьи
+        # нельзя было воспроизвести в принципе.
+        model = EfficientPointTransformer(
             num_classes=self.config['num_classes'],
-            d_model=self.config['d_model'],
-            nhead=self.config['nhead'],
-            debug=self.config.get('debug_model', False)
+            dim=self.config.get('transformer_dim', 128),
+            depth=self.config.get('transformer_depth', 4),
+            heads=self.config.get('nhead', 4),
+            dropout=self.config.get('transformer_dropout', 0.1),
         ).to(self.device)
 
-        class_weights = dataset.get_label_weights().to(self.device)
-        criterion = FocalLoss(gamma=self.config['focal_gamma'], alpha=class_weights)
+        # Веса классов - те же, что и у всех остальных моделей (Eq. 2 статьи),
+        # считаем по ВСЕМ json, а не по выборке в 1000 кейсов.
+        class_weights = torch.tensor(
+            paper_class_weights([p[1] for p in dataset.pairs],
+                                num_classes=self.config['num_classes']),
+            dtype=torch.float32).to(self.device)
+        # AdaptiveFocalLoss с adaptive=False - это focal loss статьи
+        # (фиксированная gamma + веса классов), т.е. тот же лосс, что у Hybrid.
+        criterion = AdaptiveFocalLoss(alpha=class_weights,
+                                      gamma=self.config['focal_gamma'],
+                                      adaptive=False)
         optimizer = optim.AdamW(model.parameters(), lr=self.config['lr'], weight_decay=self.config['weight_decay'])
         scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=20, T_mult=2, eta_min=1e-6)
         scaler = GradScaler(enabled=self.config['use_amp'])
@@ -150,7 +155,6 @@ def main():
         'device': torch.device('cuda' if torch.cuda.is_available() else 'cpu'),
         'use_amp': torch.cuda.is_available(),
         'num_classes': 35,
-        'binary': False,
         'val_split': 0.2,
         'num_workers': 4,
 

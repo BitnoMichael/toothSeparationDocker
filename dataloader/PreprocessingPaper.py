@@ -18,6 +18,27 @@ from torch_geometric.data import Data
 
 from utils.elastic_distortion import ElasticDistortion
 
+
+def patient_key(path):
+    """Идентификатор пациента (case) по пути к .obj.
+
+    В датасете 3DTeethSeg'22 один case = один пациент, а сканы хранятся как
+    <case_id>/<case_id>_lower.obj и <case_id>/<case_id>_upper.obj
+    (см. Split_Data_900.py, который пишет "<case>_lower"/"<case>_upper").
+    "_lower"/"_upper" отбрасываются, чтобы обе челюсти одного пациента
+    попали в одну и ту же выборку.
+
+    Раньше эта логика жила только в DataLoader_HybridTransformer.py и была
+    недоступна базовым моделям -> их сплит был по файлам, т.е. обе челюсти
+    одного пациента могли оказаться и в train, и в val (утечка по пациенту).
+    """
+    stem = os.path.splitext(os.path.basename(str(path)))[0]
+    for suffix in ('_lower', '_upper'):
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem
+
+
 PAPER_NUM_POINTS = 65536
 PAPER_ROT_MAX = np.pi / 18.0      # +/- 10 degrees
 PAPER_SCALE_MIN = 0.9
@@ -194,13 +215,52 @@ def paper_class_weights(json_files, num_classes=53):
 
 def paper_split(n_samples, train_ratio=PAPER_TRAIN_RATIO,
                 val_ratio=PAPER_VAL_RATIO, test_ratio=PAPER_TEST_RATIO,
-                seed=42):
-    """70 / 20 / 10 deterministic split. Returns (train_idx, val_idx, test_idx)."""
+                seed=42, groups=None):
+    """70 / 20 / 10 deterministic split. Returns (train_idx, val_idx, test_idx).
+
+    groups (опционально) - список идентификаторов пациента (по одному на
+    образец). Если он задан, сплит делается ПО ПАЦИЕНТАМ: обе челюсти одного
+    case попадают в одну и ту же часть. Без groups поведение прежнее (по
+    файлам) - именно из-за него базовые модели в Table 2 получали завышенную
+    метрику: ~70% валидационных сканов имели «вторую челюсть» в train.
+    """
     rng = np.random.RandomState(seed)
     indices = np.arange(n_samples)
     rng.shuffle(indices)
-    n_train = int(n_samples * train_ratio)
-    n_val = int(n_samples * val_ratio)
-    n_test = n_samples - n_train - n_val
-    return (indices[:n_train], indices[n_train:n_train + n_val],
-            indices[n_train + n_val:])
+    if groups is None:
+        n_train = int(n_samples * train_ratio)
+        n_val = int(n_samples * val_ratio)
+        n_test = n_samples - n_train - n_val
+        return (indices[:n_train], indices[n_train:n_train + n_val],
+                indices[n_train + n_val:])
+
+    # группировка по пациенту
+    uniq = sorted(set(groups))
+    rng.shuffle(uniq)
+    n_pat_train = int(len(uniq) * train_ratio)
+    n_pat_val = int(len(uniq) * val_ratio)
+    part = {}
+    for i, g in enumerate(uniq):
+        if i < n_pat_train:
+            part[g] = 0
+        elif i < n_pat_train + n_pat_val:
+            part[g] = 1
+        else:
+            part[g] = 2
+    buckets = [[], [], []]
+    for idx in indices:
+        buckets[part[groups[idx]]].append(idx)
+    return (np.array(buckets[0], dtype=np.int64),
+            np.array(buckets[1], dtype=np.int64),
+            np.array(buckets[2], dtype=np.int64))
+
+
+def patient_groups(dataset):
+    """Идентификатор пациента для каждого образца датасета (obj_files)."""
+    obj_files = getattr(dataset, 'obj_files', None)
+    if obj_files is None:
+        pairs = getattr(dataset, 'pairs', None)
+        if pairs is None:
+            return None
+        obj_files = [p[0] for p in pairs]
+    return [patient_key(p) for p in obj_files]

@@ -13,20 +13,10 @@ from utils.elastic_distortion import ElasticDistortion
 from torch_geometric.data import Data
 
 
-def patient_key(path):
-    """Идентификатор пациента (case) по пути к .obj.
-
-    В датасете 3DTeethSeg'22 один case = один пациент, а сканы хранятся как
-    <case_id>/<case_id>_lower.obj и <case_id>/<case_id>_upper.obj
-    (см. Split_Data_900.py, который пишет "<case>_lower"/"<case>_upper").
-    Поэтому "_lower"/"_upper" отбрасываются, чтобы обе челюсти одного
-    пациента попали в одну и ту же выборку.
-    """
-    stem = os.path.splitext(os.path.basename(path))[0]
-    for suffix in ('_lower', '_upper'):
-        if stem.endswith(suffix):
-            return stem[: -len(suffix)]
-    return stem
+# patient_key живёт в общем модуле (dataloader/PreprocessingPaper.py), чтобы
+# базовые модели могли делать сплит по пациентам, а не по файлам.
+# Здесь он переэкспортируется, т.к. его импортируют Train_Hybrid.py и др.
+from dataloader.PreprocessingPaper import patient_key  # noqa: E402,F401
 
 
 class ObjDataset(Dataset):

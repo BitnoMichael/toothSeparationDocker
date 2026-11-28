@@ -8,6 +8,8 @@ from sklearn.neighbors import NearestNeighbors
 from sklearn.utils.class_weight import compute_class_weight
 from collections import defaultdict
 
+from dataloader.PreprocessingPaper import remap_labels_fdi
+
 
 class DentalDataset(Dataset):
     def __init__(self, obj_dir, json_dir, num_points=8192, max_vertices=250000,
@@ -72,10 +74,14 @@ class DentalDataset(Dataset):
             vertices = vertices[indices]
             labels = labels[indices]
         elif vertices.shape[0] < self.num_points:
-            # Pad with zeros if needed
-            padding = np.zeros((self.num_points - vertices.shape[0], 3))
-            vertices = np.vstack([vertices, padding])
-            labels = np.pad(labels, (0, self.num_points - labels.shape[0]), 'constant')
+            # Короткий скан: точки добираем выборкой С ЗАМЕНОЙ, а не нулями.
+            # Нули давали бы в сеть точку в начале координат с меткой "фон" -
+            # это искажало бы и обучение, и метрику базовой модели.
+            extra = np.random.choice(vertices.shape[0],
+                                      self.num_points - vertices.shape[0],
+                                      replace=True)
+            vertices = np.vstack([vertices, vertices[extra]])
+            labels = np.concatenate([labels, labels[extra]])
 
         return {
             'vertices': torch.FloatTensor(vertices),
@@ -142,22 +148,11 @@ class DentalDataset(Dataset):
         if len(labels) > self.max_vertices:
             labels = labels[:self.max_vertices]
 
-        # Convert to FDI numbering system
-        converted = np.zeros_like(labels)
-        for i, label in enumerate(labels):
-            if label == 0:
-                converted[i] = 0  # Gingiva
-            elif 11 <= label <= 18:
-                converted[i] = label - 10  # Upper right (1-8)
-            elif 21 <= label <= 28:
-                converted[i] = label - 20 + 8  # Upper left (9-16)
-            elif 31 <= label <= 38:
-                converted[i] = label - 30 + 16  # Lower left (17-24)
-            elif 41 <= label <= 48:
-                converted[i] = label - 40 + 24  # Lower right (25-32)
-            else:
-                converted[i] = 0  # Unknown/invalid
-
+        # Ремаппинг FDI -> [0, 52] берём ОБЩИЙ (dataloader/PreprocessingPaper.py),
+        # чтобы у всех моделей была одна и та же нумерация классов.
+        # Локальная версия знала только постоянные зубы (1-32) и молча
+        # отправляла всё остальное в фон.
+        converted = remap_labels_fdi(labels)
         return converted
 
     def _augment_data(self, vertices):

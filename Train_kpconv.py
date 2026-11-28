@@ -6,7 +6,8 @@ import torch.nn.functional as F
 import numpy as np
 import optuna
 from tqdm import tqdm
-from torch.utils.data import random_split
+from torch.utils.data import random_split, Subset
+from dataloader.PreprocessingPaper import paper_split, patient_groups
 from torch.optim import Adam, AdamW
 from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
 from torch.cuda.amp import autocast, GradScaler
@@ -179,11 +180,18 @@ def build_loaders(num_points, batch_size):
     dataset = ObjDataset(config['data_path'], config['gt_path'],
                          num_points=num_points, num_classes=config['num_classes'],
                          augment=True)
-    train_size = int((1 - config['val_split'] - config['test_split']) * len(dataset))
-    val_size = int(config['val_split'] * len(dataset))
-    test_size = len(dataset) - train_size - val_size
-    train_dataset, val_dataset, test_dataset = random_split(
-        dataset, [train_size, val_size, test_size])
+    # Сплит ПО ПАЦИЕНТАМ (paper_split с группами), а не по файлам: иначе обе
+    # челюсти одного case попадают и в train, и в val -> утечка по пациенту
+    # и завышенная метрика (в отличие от нашего основного прогона).
+    train_idx, val_idx, _ = paper_split(
+        len(dataset),
+        train_ratio=1 - config['val_split'] - config['test_split'],
+        val_ratio=config['val_split'],
+        test_ratio=config['test_split'],
+        seed=config.get('seed', 42),
+        groups=patient_groups(dataset))
+    train_dataset = Subset(dataset, train_idx.tolist())
+    val_dataset = Subset(dataset, val_idx.tolist())
 
     train_loader = GeometricDataLoader(train_dataset, batch_size=batch_size, shuffle=True,
                                        num_workers=config['num_workers'], pin_memory=True, drop_last=True)

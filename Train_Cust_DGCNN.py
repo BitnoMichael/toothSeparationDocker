@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader, SubsetRandomSampler
+from dataloader.PreprocessingPaper import paper_split, patient_groups
 import numpy as np
 from torch.cuda.amp import GradScaler, autocast
 import optuna
@@ -121,19 +122,25 @@ def train_model(trial, config):
         num_classes=config['num_classes']
     )
 
-    indices = np.arange(len(dataset))
-    np.random.shuffle(indices)
-    n_train = int((1 - config['val_split'] - config['test_split']) * len(dataset))
-    n_val = int(config['val_split'] * len(dataset))
+    # Сплит ПО ПАЦИЕНТАМ (paper_split с группами), а не по файлам: иначе обе
+    # челюсти одного case попадают и в train, и в val -> утечка по пациенту
+    # и завышенная метрика (в отличие от нашего основного прогона).
+    train_idx, val_idx, _ = paper_split(
+        len(dataset),
+        train_ratio=1 - config['val_split'] - config['test_split'],
+        val_ratio=config['val_split'],
+        test_ratio=config['test_split'],
+        seed=config.get('seed', 42),
+        groups=patient_groups(dataset))
 
     train_loader = DataLoader(
         dataset, batch_size=config['batch_size'],
-        sampler=SubsetRandomSampler(indices[:n_train]),
+        sampler=SubsetRandomSampler(train_idx.tolist()),
         num_workers=config['num_workers'], pin_memory=True
     )
     val_loader = DataLoader(
         dataset, batch_size=config['batch_size'],
-        sampler=SubsetRandomSampler(indices[n_train:n_train + n_val]),
+        sampler=SubsetRandomSampler(val_idx.tolist()),
         num_workers=config['num_workers'], pin_memory=True
     )
 
