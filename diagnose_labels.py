@@ -145,6 +145,7 @@ def color_stats(xyz, colors, labels):
 
 
 def find_cases(obj_root):
+    """Список .obj в папке: (путь, относительный путь), отсортированный."""
     cases = []
     for root, _, files in os.walk(obj_root):
         for f in files:
@@ -153,6 +154,92 @@ def find_cases(obj_root):
                 cases.append((os.path.join(root, f), rel))
     cases.sort(key=lambda t: t[1])
     return cases
+
+
+def case_key(rel):
+    """Ключ кейса: путь без '_lower'/'_upper' в имени файла.
+
+    Нужно, чтобы выборка кейсов не натыкалась только на одну челюсть:
+    при равномерном шаге по отсортированному списку файлов '_lower.obj'
+    всегда идёт раньше '_upper.obj', и в выборку попадали только нижние.
+    """
+    d, name = os.path.split(rel)
+    stem, ext = os.path.splitext(name)
+    for suf in ('_lower', '_upper', '-lower', '-upper', '_Lower', '_Upper'):
+        if stem.endswith(suf):
+            stem = stem[: -len(suf)]
+            break
+    return os.path.join(d, stem)
+
+
+def sample_by_case(cases, n_cases):
+    """Выбирает n_cases кейсов (равномерно по отсортированному списку),
+    возвращая ВСЕ файлы выбранных кейсов (то есть обе челюсти)."""
+    if not n_cases or n_cases <= 0 or n_cases >= len(cases):
+        return cases
+    groups = defaultdict(list)
+    for obj_path, rel in cases:
+        groups[case_key(rel)].append((obj_path, rel))
+    keys = sorted(groups.keys())
+    step = len(keys) / float(n_cases)
+    picked = [keys[int(i * step)] for i in range(n_cases)]
+    picked = sorted(set(picked))
+    out = []
+    for k in picked:
+        out.extend(sorted(groups[k], key=lambda t: t[1]))
+    return out
+
+
+def run_classes_only(gt_dir, split, args):
+    """Быстрый проход по ВСЕМ .json сплита: распределение классов и число
+    сканов с молочными зубами. .obj не читаются вовсе - это в разы быстрее."""
+    json_files = []
+    for root, _, files in os.walk(gt_dir):
+        for f in files:
+            if f.endswith('.json'):
+                json_files.append(os.path.join(root, f))
+    json_files.sort()
+    counts = defaultdict(float)
+    n_dec_scans = 0
+    n_dec_points = 0
+    n_ok = 0
+    per_jaw = defaultdict(lambda: {'scans': 0, 'dec_scans': 0, 'bg': 0.0, 'pts': 0.0})
+    for jf in json_files:
+        try:
+            labels = read_labels(jf)
+        except Exception as e:
+            print(f"  ⚠ {os.path.basename(jf)}: {e}")
+            continue
+        n_ok += 1
+        ids, cnts = np.unique(labels, return_counts=True)
+        for i, c in zip(ids, cnts):
+            counts[int(i)] += int(c)
+        dec = np.isin(labels, list(DECIDUOUS))
+        jaw = 'lower' if 'lower' in os.path.basename(jf).lower() else (
+            'upper' if 'upper' in os.path.basename(jf).lower() else '?')
+        per_jaw[jaw]['scans'] += 1
+        per_jaw[jaw]['pts'] += labels.size
+        per_jaw[jaw]['bg'] += float((labels == 0).sum())
+        if dec.any():
+            n_dec_scans += 1
+            n_dec_points += int(dec.sum())
+            per_jaw[jaw]['dec_scans'] += 1
+    total = sum(counts.values())
+    print(f"\n=== {split}: файлов .json = {len(json_files)}, прочитано = {n_ok}, "
+          f"точек = {int(total):,}")
+    print(f"  сканов с молочными зубами (FDI 51-85): {n_dec_scans} из {n_ok} "
+          f"({100.0 * n_dec_scans / max(n_ok, 1):.2f}%), точек молочных: "
+          f"{int(n_dec_points):,} ({100.0 * n_dec_points / max(total, 1):.3f}%)")
+    present = sorted(counts.keys())
+    print(f"  классов с ненулевым GT: {len(present)} из 53")
+    dec_present = [c for c in present if c in DECIDUOUS]
+    print(f"  молочных классов с ненулевым GT: {len(dec_present)} из 20 "
+          f"({dec_present if dec_present else 'нет'})")
+    for jaw in sorted(per_jaw):
+        j = per_jaw[jaw]
+        print(f"      {jaw:5s}: сканов {j['scans']:5d}, из них с молочными "
+              f"{j['dec_scans']:4d}, доля фона {100 * j['bg'] / max(j['pts'], 1):.1f}%")
+    return counts
 
 
 def main():
@@ -164,26 +251,36 @@ def main():
                     help='сколько случаев разбирать на сплит (0 = все)')
     ap.add_argument('--knn', type=int, default=10)
     ap.add_argument('--out', default='', help='CSV с распределением классов')
+    ap.add_argument('--classes_only', action='store_true',
+                    help='быстрый режим: читать ТОЛЬКО .json (без .obj) по всем '
+                         'сканам сплита и посчитать распределение классов. '
+                         'Отвечает на вопрос "есть ли молочные зубы в датасете" '
+                         'на всей выборке, а не на 15 кейсах.')
     args = ap.parse_args()
 
     gt_counts = defaultdict(float)   # FDI -> точек (сумма по сплитам)
-    rows = []
-    jaw_bg_frac = defaultdict(list)   # jaw -> доля фона в кейсе
-    jaw_counts = defaultdict(lambda: defaultdict(float))  # jaw -> FDI -> точек
 
     for split in args.splits:
+        # Счётчики по челюстям ОБНУЛЯЮТСЯ на каждом сплите: иначе блок
+        # "по челюстям" суммировал предыдущие сплиты (накопление).
+        jaw_bg_frac = defaultdict(list)   # jaw -> доля фона в кейсе
+        jaw_counts = defaultdict(lambda: defaultdict(float))  # jaw -> FDI -> точек
         obj_dir = os.path.join(args.root, split, 'data')
         gt_dir = os.path.join(args.root, split, 'ground-truth')
         if not os.path.isdir(obj_dir):
             print(f"\n=== {split}: папка {obj_dir} не найдена, пропускаю")
             continue
 
-        cases = find_cases(obj_dir)
-        if args.max_cases and args.max_cases < len(cases):
-            # детерминированная равномерная выборка по всем кейсам
-            step = len(cases) / float(args.max_cases)
-            cases = [cases[int(i * step)] for i in range(args.max_cases)]
-        print(f"\n=== {split}: всего .obj = {len(find_cases(obj_dir))}, разбираю {len(cases)}")
+        if args.classes_only:
+            counts = run_classes_only(gt_dir, split, args)
+            for c, v in counts.items():
+                gt_counts[c] += v
+            continue
+
+        all_cases = find_cases(obj_dir)
+        cases = sample_by_case(all_cases, args.max_cases)
+        print(f"\n=== {split}: всего .obj = {len(all_cases)}, "
+              f"кейсов {len(set(case_key(r) for _, r in all_cases))}, разбираю {len(cases)} .obj")
 
         mismatch, purities, spreads, color_spreads = [], [], [], []
         width_counter = defaultdict(int)

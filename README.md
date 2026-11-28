@@ -399,6 +399,15 @@ python diagnose_labels.py --root /app/Dataset_900 \
     --out per_class_distribution.csv
 ```
 
+Быстрый режим: читает **только** `.json` (без `.obj`) и проходит **все** сканы
+сплита - отвечает на вопрос «есть ли молочные зубы в датасете» на всей
+выборке, а не на 15 кейсах (минуты, CPU, ничего не грузит):
+
+```bash
+python diagnose_labels.py --root /app/Dataset_900 \
+    --splits train validation test --classes_only --out per_class_distribution.csv
+```
+
 Или одной командой «диагностика → обучение» (обёртка `run_diagnostics_and_train.py`):
 сначала проверка данных (результаты в `/app/checkpoints/diag/`), затем обучение с
 переданными аргументами; ошибка диагностики обучение не прерывает.
