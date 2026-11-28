@@ -59,6 +59,11 @@ FDI_CODES = ([0] + list(range(11, 19)) + list(range(21, 29)) + list(range(31, 39
              + list(range(41, 49)) + list(range(51, 56)) + list(range(61, 66))
              + list(range(71, 76)) + list(range(81, 86)))
 DECIDUOUS = set(range(51, 56)) | set(range(61, 66)) | set(range(71, 76)) | set(range(81, 86))
+# Полный набор валидных FDI-кодов (ровно те, что покрывает _remap_labels):
+# 0 + 11-18 + 21-28 + 31-38 + 41-48 + 51-55 + 61-65 + 71-75 + 81-85 = 53 кода.
+FDI_SET = (set([0]) | set(range(11, 19)) | set(range(21, 29)) | set(range(31, 39))
+           | set(range(41, 49)) | set(range(51, 56)) | set(range(61, 66))
+           | set(range(71, 76)) | set(range(81, 86)))
 
 
 def read_obj(path):
@@ -200,6 +205,8 @@ def run_classes_only(gt_dir, split, args):
                 json_files.append(os.path.join(root, f))
     json_files.sort()
     counts = defaultdict(float)
+    unknown_counts = defaultdict(float)
+    n_unknown_scans = 0
     n_dec_scans = 0
     n_dec_points = 0
     n_ok = 0
@@ -214,6 +221,10 @@ def run_classes_only(gt_dir, split, args):
         ids, cnts = np.unique(labels, return_counts=True)
         for i, c in zip(ids, cnts):
             counts[int(i)] += int(c)
+            if int(i) not in FDI_SET:
+                unknown_counts[int(i)] += int(c)
+        if any(int(i) not in FDI_SET for i in ids):
+            n_unknown_scans += 1
         dec = np.isin(labels, list(DECIDUOUS))
         jaw = 'lower' if 'lower' in os.path.basename(jf).lower() else (
             'upper' if 'upper' in os.path.basename(jf).lower() else '?')
@@ -230,6 +241,13 @@ def run_classes_only(gt_dir, split, args):
     print(f"  сканов с молочными зубами (FDI 51-85): {n_dec_scans} из {n_ok} "
           f"({100.0 * n_dec_scans / max(n_ok, 1):.2f}%), точек молочных: "
           f"{int(n_dec_points):,} ({100.0 * n_dec_points / max(total, 1):.3f}%)")
+    print(f"  НЕИЗВЕСТНЫХ FDI-кодов (нет в таблице ремаппинга -> метка -1): "
+          f"{int(sum(unknown_counts.values())):,} точек в {n_unknown_scans} сканах"
+          + (f" -> {dict(unknown_counts)}" if unknown_counts else ""))
+    if n_unknown_scans:
+        print("  ⚠️ Такие сканы ВЫПАДАЮТ из обучения: метка -1 не проходит через "
+              "cross_entropy, а широкий except в __getitem__ молча подставляет "
+              "следующий образец.")
     present = sorted(counts.keys())
     print(f"  классов с ненулевым GT: {len(present)} из 53")
     dec_present = [c for c in present if c in DECIDUOUS]
