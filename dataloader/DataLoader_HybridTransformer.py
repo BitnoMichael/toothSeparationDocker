@@ -323,12 +323,24 @@ class ObjDataset(Dataset):
             features[:, :3] = self._normalize_pos(features[:, :3])
             labels = self._remap_labels(labels) # Apply the new remapping
 
-            if len(features) < self.num_points:
+            with_replacement = len(features) < self.num_points
+            if with_replacement:
                 indices = self._rng(idx).choice(len(features), self.num_points, replace=True)
             else:
                 indices = self._rng(idx).choice(len(features), self.num_points, replace=False)
 
             features, labels = features[indices], labels[indices]
+
+            if with_replacement:
+                # Скан короче num_points -> точки выбираются С ЗАМЕНОЙ, и в сеть
+                # попадают ТОЧНЫЕ дубликаты. FPS на точных дублях вырождается
+                # (расстояние 0 -> один и тот же центроид), и весь скан
+                # (4% выборки) приходит в сеть вырожденным.
+                # Микро-джиттер порядка 1e-5 в нормализованных координатах
+                # (~0.001 мм) не меняет геометрию, но ломает вырождение.
+                jitter = self._rng(idx).normal(0.0, 1e-5,
+                                               size=(self.num_points, 3)).astype(np.float32)
+                features[:, :3] += jitter
 
             return {
                 'pos': torch.from_numpy(features[:, :3]).float(),
