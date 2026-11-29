@@ -83,14 +83,24 @@ class ConfusionMeter:
         self.n = num_classes
         self.device = device
         self.conf = torch.zeros(num_classes, num_classes, dtype=torch.long, device=device)
+        # Матрицы ошибок отдельно по челюстям: 1..16 = верхняя, 17..32 = нижняя.
+        # Нужно, чтобы видеть, не «переучивается» ли модель на одну челюсть
+        # за счёт другой (в суммарной per-class метрике это не видно).
+        self.conf_jaw = {'upper': torch.zeros(num_classes, num_classes,
+                                              dtype=torch.long, device=device),
+                         'lower': torch.zeros(num_classes, num_classes,
+                                              dtype=torch.long, device=device)}
 
-    def update(self, pred, target):
+    def update(self, pred, target, jaw=None):
         pred = pred.detach().view(-1)
         target = target.detach().view(-1)
         k = (target >= 0) & (target < self.n)
         pred, target = pred[k], target[k]
         idx = (target * self.n + pred).to(torch.long)
-        self.conf += torch.bincount(idx, minlength=self.n * self.n).reshape(self.n, self.n)
+        binc = torch.bincount(idx, minlength=self.n * self.n).reshape(self.n, self.n)
+        self.conf += binc
+        if jaw in self.conf_jaw:
+            self.conf_jaw[jaw] += binc
 
     def compute(self):
         conf = self.conf.double()
@@ -206,7 +216,7 @@ class DentalSegmentationTrainer:
                     optimizer.zero_grad()
 
             if use_conf:
-                meter.update(outputs.argmax(dim=-1), y)
+                meter.update(outputs.argmax(dim=-1), y, jaw=self._jaw_of(y))
                 acc = iou = 0.0
             else:
                 acc, iou = self.compute_metrics(outputs, y)
@@ -227,7 +237,10 @@ class DentalSegmentationTrainer:
         return {'loss': total_loss / len(loader), 'accuracy': acc, 'mIoU': miou,
                 'accuracy_legacy': total_acc_leg / len(loader),
                 'mIoU_legacy': total_iou_leg / len(loader),
-                'confusion': (meter.conf.cpu().numpy() if use_conf else None)}
+                'confusion': (meter.conf.cpu().numpy() if use_conf else None),
+                'confusion_jaw': ({j: c.cpu().numpy()
+                                   for j, c in meter.conf_jaw.items()}
+                                  if use_conf else None)}
 
     # ------------------------------------------------------------------ BatchNorm
     # КЛЮЧЕВОЙ МЕХАНИЗМ НЕСТАБИЛЬНОСТИ val-метриКИ.
@@ -505,6 +518,25 @@ class DentalSegmentationTrainer:
 
     # ------------------------------------------------------------------ per-class
     @staticmethod
+    def _jaw_of(target):
+        """Челюсть сэмпла по его GT-меткам: 1..16 = верхняя, 17..32 = нижняя.
+
+        Классы 33+ (молочные зубы) в обеих челюстях, поэтому при их
+        присутствии ориентируемся на постоянные зубы.
+        """
+        t = target.detach().view(-1)
+        if t.numel() == 0:
+            return None
+        present = torch.unique(t)
+        has_upper = bool(((present >= 1) & (present <= 16)).any())
+        has_lower = bool(((present >= 17) & (present <= 32)).any())
+        if has_upper and not has_lower:
+            return 'upper'
+        if has_lower and not has_upper:
+            return 'lower'
+        return None
+
+    @staticmethod
     def _fdi_code(cls):
         """Индекс класса (0-52) -> FDI-код зуба (0 = фон)."""
         if cls == 0:
@@ -516,9 +548,15 @@ class DentalSegmentationTrainer:
                 return fdi_lo + (cls - base)
         return -1
 
-    def _dump_per_class(self, conf, epoch):
+    def _dump_per_class(self, conf, epoch, conf_jaw=None):
         """Выгрузка per-class IoU/precision/recall - показывает, КАКИЕ классы
-        тянут глобальный mIoU вниз (например, редкие молочные зубы)."""
+        тянут глобальный mIoU вниз (например, редкие молочные зубы).
+
+        Если переданы матрицы по челюстям, дополнительно пишется
+        per_class_metrics_by_jaw.csv: по верхней и нижней челюсти отдельно.
+        Нужен, чтобы увидеть перекос (модель может выигрывать на верхней
+        челюсти, теряя на нижней, и в суммарной метрике это не видно).
+        """
         path = os.path.join(self.config['save_path'], 'per_class_metrics.csv')
         new_file = not os.path.exists(path)
         conf = np.asarray(conf, dtype=np.float64)
@@ -538,6 +576,35 @@ class DentalSegmentationTrainer:
                 w.writerow([epoch, c, self._fdi_code(c), int(c >= 33),
                             int(gt[c]), int(pp[c]), round(iou, 6),
                             round(prec, 6), round(rec, 6)])
+
+        if conf_jaw:
+            jaw_path = os.path.join(self.config['save_path'], 'per_class_metrics_by_jaw.csv')
+            jaw_new = not os.path.exists(jaw_path)
+            with open(jaw_path, 'a', newline='') as f:
+                w = csv.writer(f)
+                if jaw_new:
+                    w.writerow(['epoch', 'jaw', 'class_idx', 'fdi_code',
+                                'gt_points', 'pred_points', 'iou',
+                                'precision', 'recall'])
+                for jaw in ('upper', 'lower'):
+                    cj = np.asarray(conf_jaw.get(jaw), dtype=np.float64)
+                    if cj.size == 0:
+                        continue
+                    tp_j = np.diag(cj)
+                    gt_j = cj.sum(1)
+                    pp_j = cj.sum(0)
+                    union_j = gt_j + pp_j - tp_j
+                    for c in range(cj.shape[0]):
+                        if gt_j[c] == 0 and pp_j[c] == 0:
+                            continue
+                        iou_j = tp_j[c] / union_j[c] if union_j[c] > 0 else 0.0
+                        prec_j = tp_j[c] / pp_j[c] if pp_j[c] > 0 else 0.0
+                        rec_j = tp_j[c] / gt_j[c] if gt_j[c] > 0 else 0.0
+                        w.writerow([epoch, jaw, c, self._fdi_code(c),
+                                    int(gt_j[c]), int(pp_j[c]), round(iou_j, 6),
+                                    round(prec_j, 6), round(rec_j, 6)])
+            print(f"    per-class метрики (по челюстям) -> {os.path.basename(jaw_path)}")
+
         print(f"    per-class метрики -> {os.path.basename(path)}")
 
     # ------------------------------------------------------------------ split
@@ -735,7 +802,8 @@ class DentalSegmentationTrainer:
                 self._bn_restore(bn_snap)
 
             if self.config.get('dump_per_class') and val_metrics.get('confusion') is not None:
-                self._dump_per_class(val_metrics['confusion'], epoch + 1)
+                self._dump_per_class(val_metrics['confusion'], epoch + 1,
+                                     val_metrics.get('confusion_jaw'))
             print(f"Val   | Loss: {val_metrics['loss']:.6f} | Acc: {val_metrics['accuracy']:.4f} "
                   f"| mIoU: {val_metrics['mIoU']:.4f} "
                   f"| mIoU_legacy: {val_metrics['mIoU_legacy']:.4f} "

@@ -222,7 +222,7 @@ docker run --gpus all --rm --shm-size=16g \
 | `--val_split` | — | `0.2` |
 | `--test_split` | — | `0.1` |
 | `--early_stopping_patience` | — | `20` |
-| `--dump_per_class` | — | (флаг) выгружать per-class IoU/precision/recall в `per_class_metrics.csv` |
+| `--dump_per_class` | — | (флаг) выгружать per-class IoU/precision/recall в `per_class_metrics.csv` (и `per_class_metrics_by_jaw.csv` — отдельно по верхней/нижней челюсти) |
 | `--bn_momentum` | — | `0.01` (окно running-статистик BN ~100 батчей вместо ~10) |
 | `--bn_recalibrate` | — | `0` (выключено). Пересчитать BN-статистики на N образцах val-набора перед оценкой |
 | `--min_epochs` | — | `0` (выключено). **Рекомендуется 40-150**: ранний стоп не срабатывает раньше этой эпохи |
@@ -389,6 +389,12 @@ python Train_Hybrid.py ... --dump_per_class
 
 ```bash
 python verify_class_weights.py --csv per_class_metrics.csv
+
+# Отдельно по челюстям (появляется при --dump_per_class):
+#   epoch,jaw,class_idx,fdi_code,gt_points,pred_points,iou,precision,recall
+#   jaw in {upper, lower} — верхняя (классы 1..16) / нижняя (17..32).
+# Нужен, чтобы увидеть перекос: в суммарной метрике не видно, что модель
+# может выигрывать на одной челюсти, теряя на другой.
 ```
 
 По умолчанию поведение не меняется (`--class_weight_mode legacy`). Вариант `present` (веса только по классам, реально встречающимся в train) добавлен для явности — на результат обучения он не влияет.
