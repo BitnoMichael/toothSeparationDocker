@@ -361,6 +361,15 @@ class DentalSegmentationTrainer:
         if 'optimizer_state_dict' in checkpoint and self.optimizer is not None:
             self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
             print("✅ Optimizer state loaded")
+            # LR из командной строки перекрывает сохранённый в чекпоинте.
+            # Иначе --lr молча игнорируется при resume, а с --scheduler none
+            # обучение продолжилось бы с lr ~1e-6 (хвост косинуса) и не
+            # двигалось бы вообще.
+            for g in self.optimizer.param_groups:
+                if abs(g['lr'] - self.config['lr']) > 1e-12:
+                    print(f"ℹ️ LR из чекпоинта ({g['lr']:.3e}) заменён на --lr "
+                          f"({self.config['lr']:.3e})")
+                    g['lr'] = self.config['lr']
 
         if 'scaler_state_dict' in checkpoint and self.scaler is not None:
             self.scaler.load_state_dict(checkpoint['scaler_state_dict'])
