@@ -74,6 +74,10 @@ def get_args():
     parser.add_argument('--gpu_ids', default='0', type=str, help='GPU IDs')
     parser.add_argument('--optuna_trials', default=50, type=int, help='Number of Optuna trials')
     parser.add_argument('--epochs', default=150, type=int, help='Number of epochs for final training')
+    parser.add_argument('--aug_noise', type=float, default=0.0,
+                        help='СКО гауссова шума по координатам (только train)')
+    parser.add_argument('--aug_dropout', type=float, default=0.0,
+                        help='Доля выброшенных вершин (только train)')
     return parser.parse_args()
 
 
@@ -119,6 +123,8 @@ def train_model(trial, config):
         json_dir=config['gt_path'],
         num_points=config['num_points'],
         augment=True,
+        noise_sigma=config.get('aug_noise', 0.0),
+        point_dropout=config.get('aug_dropout', 0.0),
         num_classes=config['num_classes']
     )
 
@@ -246,6 +252,8 @@ def main():
     # Prepare a config copy with run settings for this run
     run_config = dict(config)
     run_config['data_path'] = args.data_path
+    run_config['aug_noise'] = args.aug_noise
+    run_config['aug_dropout'] = args.aug_dropout
     run_config['gt_path'] = args.gt_path
     run_config['save_path'] = args.save_path
     run_config['epochs'] = args.epochs

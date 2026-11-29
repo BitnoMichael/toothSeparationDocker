@@ -75,6 +75,10 @@ def get_args():
     parser.add_argument('--gpu_ids', default='0', type=str, help='GPU IDs')
     parser.add_argument('--optuna_trials', default=50, type=int, help='Number of Optuna trials')
     parser.add_argument('--epochs', default=150, type=int, help='Number of epochs for final training')
+    parser.add_argument('--aug_noise', type=float, default=0.0,
+                        help='СКО гауссова шума по координатам (только train)')
+    parser.add_argument('--aug_dropout', type=float, default=0.0,
+                        help='Доля выброшенных вершин (только train)')
     return parser.parse_args()
 
 
@@ -189,7 +193,9 @@ def validate(model, val_loader, loss_fn, device, num_classes):
 def build_loaders(num_points, batch_size):
     dataset = ObjDataset(config['data_path'], config['gt_path'],
                          num_points=num_points, augment=True,
-                         num_classes=config['num_classes'])
+                         num_classes=config['num_classes'],
+                         noise_sigma=config.get('aug_noise', 0.0),
+                         point_dropout=config.get('aug_dropout', 0.0))
     # Сплит ПО ПАЦИЕНТАМ (paper_split с группами), а не по файлам: иначе обе
     # челюсти одного case попадают и в train, и в val -> утечка по пациенту
     # и завышенная метрика (в отличие от нашего основного прогона).
@@ -271,6 +277,8 @@ def main():
 
     # Переопределяем пути из CLI/env, чтобы можно было запускать в контейнере.
     config['data_path'] = args.data_path
+    config['aug_noise'] = args.aug_noise
+    config['aug_dropout'] = args.aug_dropout
     config['gt_path'] = args.gt_path
 
     device = config['device']
