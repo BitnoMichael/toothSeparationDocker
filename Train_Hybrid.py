@@ -622,6 +622,9 @@ class DentalSegmentationTrainer:
             deterministic=False,
             class_weight_mode=cfg.get('class_weight_mode', 'legacy'),
             return_offsets=float(cfg.get('instance_loss', 0.0)) > 0.0,
+            # Регуляризация шумом (только train; валидация остаётся детерминированной)
+            noise_sigma=cfg.get('aug_noise', 0.0),
+            point_dropout=cfg.get('aug_dropout', 0.0),
         )
 
         # --- валидация -------------------------------------------------------
@@ -991,6 +994,15 @@ def get_args():
                              'чекпоинтами).')
     parser.add_argument('--num_queries', type=int, default=32,
                         help='Число запросов (instance queries) в query-голове')
+    parser.add_argument('--aug_noise', type=float, default=0.0,
+                        help='СКО гауссова шума по координатам в нормализованных '
+                             'единицах (1.0 = максимальный радиус скана). '
+                             'Регуляризация: модель не может выучить точные '
+                             'координаты вершин и меньше запоминает сканы. '
+                             '0 = выключено (поведение не меняется).')
+    parser.add_argument('--aug_dropout', type=float, default=0.0,
+                        help='Доля случайно выброшенных вершин (0..1): имитация '
+                             'неполного скана. 0 = выключено.')
     parser.add_argument('--class_weight_mode', choices=['legacy', 'present'], default='legacy',
                         help='legacy (по умолчанию, как в оригинале): пустые классы получают '
                              'максимальный вес. present: веса только по классам, встречающимся '
@@ -1067,6 +1079,8 @@ def main():
         'instance_loss': args.instance_loss,
         'instance_query_loss': args.instance_query_loss,
         'num_queries': args.num_queries,
+        'aug_noise': args.aug_noise,
+        'aug_dropout': args.aug_dropout,
         'log_gpu_memory': args.log_gpu_memory,
         'snapshot_code': args.snapshot_code,
         'print_complexity': args.print_complexity,
@@ -1086,6 +1100,8 @@ def main():
     print(f"LR scheduler: {config['scheduler']}")
     print(f"BatchNorm:   momentum={config['bn_momentum']}, recalibrate={config['bn_recalibrate']}")
     print(f"Per-class:   {'включён' if config['dump_per_class'] else 'выключен'}")
+    print(f"Aug noise:   sigma={config['aug_noise']} (координаты, норм. ед.), "
+          f"dropout={config['aug_dropout']}")
 
     trainer = DentalSegmentationTrainer(config)
     trainer.train()

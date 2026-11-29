@@ -27,11 +27,15 @@ class ObjDataset(Dataset):
 
     def __init__(self, obj_dir, json_dir, num_points=PAPER_NUM_POINTS,
                  transform=None, augment=True, num_classes=53,
-                 max_vertices=PAPER_MAX_VERTICES):
+                 max_vertices=PAPER_MAX_VERTICES,
+                 noise_sigma=0.0, point_dropout=0.0):
         self.obj_dir = obj_dir
         self.json_dir = json_dir
         self.num_points = num_points
         self.transform = transform
+        # Регуляризация шумом (только train): см. Train_Hybrid --aug_noise/--aug_dropout
+        self.noise_sigma = float(noise_sigma or 0.0)
+        self.point_dropout = float(point_dropout or 0.0)
         self.augment = augment
         self.num_classes = num_classes
         self.max_vertices = max_vertices
@@ -70,6 +74,8 @@ class ObjDataset(Dataset):
             num_points=self.num_points,
             augment=self.augment,
             max_vertices=self.max_vertices,
+            noise_sigma=self.noise_sigma,
+            point_dropout=self.point_dropout,
         )
 
         data = {

@@ -16,18 +16,27 @@ from torch_geometric.data import Data
 # patient_key живёт в общем модуле (dataloader/PreprocessingPaper.py), чтобы
 # базовые модели могли делать сплит по пациентам, а не по файлам.
 # Здесь он переэкспортируется, т.к. его импортируют Train_Hybrid.py и др.
-from dataloader.PreprocessingPaper import patient_key  # noqa: E402,F401
+from dataloader.PreprocessingPaper import (patient_key,  # noqa: E402,F401
+                                          apply_point_noise, drop_points)
 
 
 class ObjDataset(Dataset):
     def __init__(self, obj_dir, json_dir, num_points=8192, augment=True,
                  max_vertices=100000, binary=False, num_classes=53,
                  deterministic=False, seed=0, compute_weights=True,
-                 class_weight_mode='legacy', return_offsets=False): # Change default to 53
+                 class_weight_mode='legacy', return_offsets=False,
+                 noise_sigma=0.0, point_dropout=0.0): # Change default to 53
         self.obj_dir = obj_dir
         self.json_dir = json_dir
         self.num_points = num_points
         self.augment = augment
+        # Регуляризация шумом (только train, augment=True):
+        #   noise_sigma    - СКО гауссова шума по координатам в нормализованных
+        #                    единицах (1.0 = максимальный радиус скана);
+        #   point_dropout  - доля случайно выброшенных вершин.
+        # По умолчанию 0 -> поведение обучения не меняется.
+        self.noise_sigma = float(noise_sigma or 0.0)
+        self.point_dropout = float(point_dropout or 0.0)
         self.max_vertices = max_vertices
         self.binary = binary
         self.num_classes = num_classes # Should be 53 for FDI
@@ -356,6 +365,18 @@ class ObjDataset(Dataset):
                 features = self._safe_elastic_distort(features)
 
             features[:, :3] = self._normalize_pos(features[:, :3])
+
+            # Шум/дропаут - ТОЛЬКО на train (augment=True). На валидации
+            # augment=False, поэтому метрика остаётся детерминированной.
+            if self.augment and self.point_dropout > 0:
+                if instances is not None:
+                    features, labels, instances = drop_points(
+                        features, labels, self.point_dropout, instances=instances)
+                else:
+                    features, labels = drop_points(features, labels, self.point_dropout)
+            if self.augment and self.noise_sigma > 0:
+                features = apply_point_noise(features, self.noise_sigma)
+
             labels = self._remap_labels(labels) # Apply the new remapping
 
             with_replacement = len(features) < self.num_points

@@ -170,6 +170,55 @@ def normalize_pos(pos):
     return pos
 
 
+def apply_point_noise(features, sigma=0.0, rng=None):
+    """Гауссов шум по координатам (после нормализации).
+
+    Работает в НОРМАЛИЗОВАННЫХ координатах: 1.0 = максимальный радиус скана.
+    Так параметр не зависит от физического размера челюсти (у разных пациентов
+    он разный) и становится сопоставимым между сканами.
+
+    Шум действует как регуляризатор: модель не может «выучить» точные
+    координаты вершин, поэтому меньше запоминает конкретные сканы.
+    При sigma = 0 (по умолчанию) поведение не меняется.
+
+    Args:
+        features: (N, 6) — xyz + rgb.
+        sigma: СКО шума по каждой координате (в нормализованных единицах).
+        rng: генератор np.random (для воспроизводимости).
+    """
+    if sigma is None or sigma <= 0:
+        return features
+    rng = rng if rng is not None else np.random
+    noise = rng.normal(0.0, sigma, size=features[:, :3].shape).astype(np.float32)
+    features[:, :3] += noise
+    return features
+
+
+def drop_points(features, labels, p=0.0, rng=None, instances=None):
+    """Случайный дропаут вершин (тренировочная регуляризация).
+
+    Имитирует неполный скан (окклюзия, пропущенные участки) и заставляет
+    сеть не полагаться на «все точки всегда на месте».
+    При p = 0 (по умолчанию) ничего не меняется.
+
+    Returns:
+        (features, labels) или (features, labels, instances), если instances
+        передан.
+    """
+    if p is None or p <= 0:
+        return (features, labels, instances) if instances is not None else (features, labels)
+    rng = rng if rng is not None else np.random
+    n = len(features)
+    keep = max(1, int(round(n * (1.0 - p))))
+    if keep >= n:
+        return (features, labels, instances) if instances is not None else (features, labels)
+    idx = rng.choice(n, keep, replace=False)
+    idx.sort()
+    if instances is not None:
+        return features[idx], labels[idx], instances[idx]
+    return features[idx], labels[idx]
+
+
 def sample_fixed(features, labels, num_points):
     if len(features) < num_points:
         indices = np.random.choice(len(features), num_points, replace=True)
@@ -180,8 +229,16 @@ def sample_fixed(features, labels, num_points):
 
 def preprocess_sample(features, labels, num_points=PAPER_NUM_POINTS,
                       augment=True, max_vertices=PAPER_MAX_VERTICES,
-                      elastic_distortion=None):
-    """Full Algorithm-1 preprocessing for one sample (same order as the Hybrid pipeline)."""
+                      elastic_distortion=None, noise_sigma=0.0,
+                      point_dropout=0.0):
+    """Full Algorithm-1 preprocessing for one sample (same order as the Hybrid pipeline).
+
+    Дополнительно (только при augment=True, т.е. только на train):
+      * point_dropout - доля случайно выброшенных вершин;
+      * noise_sigma  - СКО гауссова шума по координатам в нормализованных
+        единицах (1.0 = максимальный радиус скана).
+    Оба параметра по умолчанию 0 - поведение не меняется.
+    """
     min_len = min(len(features), len(labels))
     features, labels = features[:min_len], labels[:min_len]
 
@@ -194,6 +251,12 @@ def preprocess_sample(features, labels, num_points=PAPER_NUM_POINTS,
         features = elastic_distort(features, elastic_distortion)
 
     features[:, :3] = normalize_pos(features[:, :3])
+
+    if augment and point_dropout > 0:
+        features, labels = drop_points(features, labels, point_dropout)
+    if augment and noise_sigma > 0:
+        features = apply_point_noise(features, noise_sigma)
+
     labels = remap_labels_fdi(labels)
 
     features, labels = sample_fixed(features, labels, num_points)
